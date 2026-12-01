@@ -1,10 +1,10 @@
-//! Tauri commands: the IPC surface described in `docs/contract.md`.
+//! Tauri commands: the IPC surface the windows call.
 
 use crate::capture::{self, CaptureResult};
 use crate::config::{CaptureMode, Config};
 use crate::screen::MonitorInfo;
 use crate::storage::{self, CaptureItem};
-use crate::winlist::WindowEntry;
+use crate::winlist::{Region, WindowEntry};
 use crate::{
     autostart, clipboard, elevation, imageops, overlay, recents, screenclip, shortcuts, tray,
     AppState,
@@ -27,6 +27,7 @@ pub struct OverlayMeta {
     pub corner_radius: f64,
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<WindowEntry>,
+    pub regions: Vec<Region>,
 }
 
 /// Runs blocking work off the IPC thread.
@@ -100,11 +101,10 @@ fn apply_config(app: &tauri::AppHandle, mut config: Config) -> Result<Config, St
             }
         });
     }
-    if previous.hotkeys != config.hotkeys {
+    if previous.hotkeys != config.hotkeys || windows_shortcuts_changed(&previous, &config) {
         shortcuts::register(app);
+        // The tray lists the hotkeys, or none while only the Windows keys snip.
         tray::refresh_hotkeys(app);
-    } else if windows_shortcuts_changed(&previous, &config) {
-        shortcuts::register(app);
     }
     app.emit("config-changed", &config)
         .map_err(|error| format!("Failed to emit config-changed: {error}"))?;
@@ -236,8 +236,15 @@ pub async fn windows_shortcut_status(
 
 /// Checks GitHub for a newer release (the settings page's "Check now").
 #[tauri::command]
-pub async fn check_for_updates() -> Result<crate::updater::UpdateStatus, String> {
-    blocking("update check", crate::updater::check).await
+pub async fn check_for_updates(
+    app: tauri::AppHandle,
+) -> Result<crate::updater::UpdateStatus, String> {
+    blocking("update check", move || {
+        let status = crate::updater::check()?;
+        crate::tray::refresh_update(&app, crate::updater::offered_version());
+        Ok(status)
+    })
+    .await
 }
 
 /// Downloads, verifies and installs the newest release; Snippy restarts on success.
@@ -319,6 +326,7 @@ pub fn overlay_metadata(state: tauri::State<'_, AppState>) -> Result<OverlayMeta
         },
         monitors: session.monitors.clone(),
         windows: session.windows.clone(),
+        regions: session.regions.clone(),
     })
 }
 
@@ -360,6 +368,112 @@ pub async fn finish_rect(
 ) -> Result<CaptureResult, String> {
     capture::finish_with(app, session, move |session| {
         imageops::crop(&session.frame.rgba, x, y, width, height)
+    })
+    .await
+}
+
+/// Quick actions on a recent snip: `kind` "qr" copies its QR codes, "text" the text in it.
+#[tauri::command]
+pub async fn scan_capture(
+    app: tauri::AppHandle,
+    path: String,
+    kind: String,
+) -> Result<crate::capture::CopiedText, String> {
+    let directory = app.state::<AppState>().config()?.output.directory;
+    blocking("Scan", move || {
+        let path = storage::resolve_capture(std::path::Path::new(&path), &directory)?;
+        let image = image::open(&path)
+            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?
+            .into_rgba8();
+        let copied = match kind.as_str() {
+            "qr" => crate::scan::read_qr(&image)?,
+            "text" => crate::scan::read_text(&image)?,
+            other => return Err(format!("Unknown scan: {other}")),
+        };
+        crate::clipboard::copy_text_to_clipboard(&copied.text)?;
+        Ok(copied)
+    })
+    .await
+}
+
+/// The QR codes in the picture the editor shows (raw PNG body), for its Text view.
+#[tauri::command]
+pub async fn editor_qr(request: tauri::ipc::Request<'_>) -> Result<Vec<String>, String> {
+    let tauri::ipc::InvokeBody::Raw(png) = request.body() else {
+        return Err("The editor must send the image as raw PNG bytes".to_owned());
+    };
+    let png = png.clone();
+    blocking("QR codes", move || {
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .map_err(|error| format!("The image to read is not a valid PNG: {error}"))?
+            .into_rgba8();
+        Ok(crate::scan::qr_codes(&image))
+    })
+    .await
+}
+
+/// A selection drawn on in the overlay: its flattened pixels arrive as a raw RGBA body, with the
+/// snip in `snippy-session` and the size in `snippy-width` / `snippy-height`.
+#[tauri::command]
+pub async fn finish_drawn(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<CaptureResult, String> {
+    let tauri::ipc::InvokeBody::Raw(pixels) = request.body() else {
+        return Err("The overlay must send the drawn snip as raw RGBA bytes".to_owned());
+    };
+    let header = |name: &str| -> Result<u64, String> {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| format!("The drawn snip is missing {name}"))
+    };
+    let session = header("snippy-session")?;
+    let width = u32::try_from(header("snippy-width")?).map_err(|_| "The drawn snip is too wide")?;
+    let height =
+        u32::try_from(header("snippy-height")?).map_err(|_| "The drawn snip is too tall")?;
+    let image = drawn_image(width, height, pixels.clone())?;
+    capture::finish_with(app, session, move |_| Ok(image)).await
+}
+
+/// The overlay's pixels as an image, refusing a body whose size does not match.
+fn drawn_image(width: u32, height: u32, pixels: Vec<u8>) -> Result<image::RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("The drawn snip is empty".to_owned());
+    }
+    image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| "The drawn snip's pixels do not match its size".to_owned())
+}
+
+/// C in the overlay: copies the colour of the pixel at `(x, y)`.
+#[tauri::command]
+pub async fn finish_colour(
+    app: tauri::AppHandle,
+    session: u64,
+    x: u32,
+    y: u32,
+) -> Result<crate::capture::CopiedText, String> {
+    capture::finish_text(app, session, move |session| {
+        crate::scan::colour_at(&session.frame.rgba, x, y)
+    })
+    .await
+}
+
+/// T in the overlay: copies the QR codes, or else the text, inside the area.
+#[tauri::command]
+pub async fn finish_scan(
+    app: tauri::AppHandle,
+    session: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<crate::capture::CopiedText, String> {
+    capture::finish_text(app, session, move |session| {
+        let area = imageops::crop(&session.frame.rgba, x, y, width, height)?;
+        crate::scan::read_area(&area)
     })
     .await
 }
@@ -500,6 +614,12 @@ pub async fn is_elevated() -> Result<bool, String> {
     blocking("Elevation", elevation::is_elevated).await
 }
 
+/// Whether "Run as administrator" can apply to this Windows account (false for a standard user).
+#[tauri::command]
+pub async fn is_administrator_account() -> Result<bool, String> {
+    blocking("Elevation", elevation::is_administrator_account).await
+}
+
 #[tauri::command]
 pub fn hide_flyout(app: tauri::AppHandle) -> Result<(), String> {
     overlay::hide_flyout(&app)
@@ -620,7 +740,14 @@ fn describe_stages(stages: &[(String, u32)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::describe_stages;
+    use super::{describe_stages, drawn_image};
+
+    #[test]
+    fn a_drawn_snip_must_have_exactly_its_size_in_pixels() {
+        assert!(drawn_image(2, 2, vec![0; 16]).is_ok());
+        assert!(drawn_image(2, 2, vec![0; 15]).is_err());
+        assert!(drawn_image(0, 2, Vec::new()).is_err());
+    }
 
     #[test]
     fn page_stages_are_listed_briefly_and_safely() {

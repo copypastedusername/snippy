@@ -44,6 +44,8 @@ body[data-mode="fullscreen"] {
   backdrop-filter: blur(20px) saturate(140%);
   -webkit-backdrop-filter: blur(20px) saturate(140%);
   transform: translateX(-50%);
+  /* Scaled to its monitor from the top centre (positionToolbar). */
+  transform-origin: 50% 0;
   color-scheme: dark;
   cursor: default;
 }
@@ -51,6 +53,7 @@ body[data-mode="fullscreen"] {
 .mode-group {
   display: flex;
   align-items: center;
+  gap: 4px;
 }
 
 .tool-button {
@@ -69,6 +72,28 @@ body[data-mode="fullscreen"] {
     background var(--dur-fast) var(--ease-out);
 }
 
+/*
+ * Every button with a label (modes, Draw, the draw tools): icon, then "[r] region" in one monospace
+ * font, so the key and the word share a baseline. Same padding and spacing everywhere.
+ */
+.tool-button:has(.tool-label) {
+  width: auto;
+  gap: 8px;
+  padding: 0 10px;
+}
+
+.tool-key,
+.tool-label {
+  font: 500 13px/1 var(--font-ui);
+  white-space: nowrap;
+}
+
+/* "[r]" sits one character from its word and is dimmer, like a hint. */
+.tool-key {
+  margin-right: -2px;
+  opacity: 0.55;
+}
+
 .tool-button:hover {
   background: rgba(255, 255, 255, 0.08);
 }
@@ -82,13 +107,6 @@ body[data-mode="fullscreen"] {
   background: var(--accent-subtle);
 }
 
-.toolbar-divider {
-  width: 1px;
-  height: 20px;
-  margin: 0 2px;
-  background: rgba(255, 255, 255, 0.08);
-}
-
 .close-button:hover {
   background: var(--danger);
 }
@@ -98,8 +116,60 @@ body[data-mode="fullscreen"] {
   opacity: 0.72;
 }
 
+/* Hidden while Shift, Alt or Ctrl is held, so it never covers what is being snapped to. */
+.toolbar.is-held {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tool-button {
     transition: none;
   }
+}
+
+/* Draw before keeping: the tool bar under the selection. */
+.draw-bar {
+  gap: 4px;
+}
+
+/* The colours and the Undo / Done pair stand apart from the tools without divider lines. */
+.draw-bar .tool-button + .colour-dot,
+.draw-bar .draw-undo {
+  margin-left: 10px;
+}
+
+.draw-bar[hidden] {
+  display: none;
+}
+
+.colour-dot {
+  width: 18px;
+  height: 18px;
+  margin: 0 3px;
+  padding: 0;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-radius: 50%;
+  cursor: default;
+}
+
+.colour-dot[aria-pressed="true"] {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.draw-done {
+  color: var(--accent);
+}
+
+.draw-text {
+  position: fixed;
+  z-index: 11;
+  min-width: 120px;
+  padding: 0 2px;
+  font: 600 22px "Segoe UI", "Segoe UI Emoji", sans-serif;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px dashed rgba(255, 255, 255, 0.6);
+  outline: none;
 }

@@ -1,15 +1,16 @@
 use serde::Serialize;
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
-    WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GWL_EXSTYLE, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,4 +133,211 @@ pub fn top_level_windows(origin: (i32, i32), bounds: (u32, u32)) -> Vec<WindowEn
         log::warn!("EnumWindows failed: {error}");
     }
     context.windows
+}
+
+/// What a hover region is: a control inside a window, a window's client area or the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegionKind {
+    Control,
+    Client,
+    Window,
+}
+
+/// A rectangle the overlay offers on Alt + hover (frame pixels), as ShareX does: the controls
+/// inside each window, its client area and the window itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub kind: RegionKind,
+}
+
+/// Upper bound on hover regions, so a window with thousands of controls cannot stall a snip.
+const MAX_REGIONS: usize = 4000;
+/// A client area this close to its window on every side is the window (self-drawn title bars).
+const CLIENT_TOLERANCE: i32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl Bounds {
+    fn intersect(self, other: Bounds) -> Option<Bounds> {
+        let result = Bounds {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (result.right > result.left && result.bottom > result.top).then_some(result)
+    }
+
+    fn contains(self, other: Bounds) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
+    fn area(self) -> i64 {
+        i64::from(self.right - self.left) * i64::from(self.bottom - self.top)
+    }
+
+    fn same_as_window(self, window: Bounds) -> bool {
+        self.left - window.left <= CLIENT_TOLERANCE
+            && self.top - window.top <= CLIENT_TOLERANCE
+            && window.right - self.right <= CLIENT_TOLERANCE
+            && window.bottom - self.bottom <= CLIENT_TOLERANCE
+    }
+}
+
+/// Visible descendants of `window`, each clipped to the window.
+fn child_bounds(window: HWND, clip: Bounds) -> Vec<Bounds> {
+    struct Children {
+        clip: Bounds,
+        found: Vec<Bounds>,
+    }
+    unsafe extern "system" fn callback(child: HWND, data: LPARAM) -> BOOL {
+        let children = &mut *(data.0 as *mut Children);
+        if children.found.len() >= MAX_REGIONS {
+            return false.into();
+        }
+        if !IsWindowVisible(child).as_bool() {
+            return true.into();
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(child, &mut rect).is_ok() {
+            let bounds = Bounds {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            if let Some(clipped) = bounds.intersect(children.clip) {
+                children.found.push(clipped);
+            }
+        }
+        true.into()
+    }
+    let mut children = Children {
+        clip,
+        found: Vec::new(),
+    };
+    // SAFETY: the callback only runs during this call and gets a pointer to `children`, which
+    // outlives it. A failure just means no controls are offered.
+    let _ = unsafe {
+        EnumChildWindows(
+            window,
+            Some(callback),
+            LPARAM((&mut children as *mut Children) as isize),
+        )
+    };
+    children.found
+}
+
+/// The window's client area in screen pixels.
+fn client_bounds(window: HWND) -> Option<Bounds> {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries on a window handle; a stale handle makes them fail.
+    unsafe {
+        GetClientRect(window, &mut rect).ok()?;
+        let mut corner = POINT { x: 0, y: 0 };
+        if !ClientToScreen(window, &mut corner).as_bool() {
+            return None;
+        }
+        Some(Bounds {
+            left: corner.x,
+            top: corner.y,
+            right: corner.x + rect.right,
+            bottom: corner.y + rect.bottom,
+        })
+    }
+}
+
+/// Hover regions for `windows` (topmost first, frame pixels), in the order ShareX tries them:
+/// for each window from the top, its controls (smallest first), its client area, then the window.
+/// A control or client area wholly inside a region already listed is hidden behind it and dropped.
+pub fn window_regions(windows: &[WindowEntry], origin: (i32, i32)) -> Vec<Region> {
+    let mut accepted: Vec<(Bounds, RegionKind)> = Vec::new();
+    for entry in windows {
+        let window = Bounds {
+            left: origin.0 + entry.x,
+            top: origin.1 + entry.y,
+            right: origin.0 + entry.x + entry.width as i32,
+            bottom: origin.1 + entry.y + entry.height as i32,
+        };
+        let hwnd = HWND(entry.id as usize as *mut c_void);
+        let mut inner: Vec<(Bounds, RegionKind)> = child_bounds(hwnd, window)
+            .into_iter()
+            .map(|bounds| (bounds, RegionKind::Control))
+            .collect();
+        if let Some(client) = client_bounds(hwnd).and_then(|client| client.intersect(window)) {
+            if !client.same_as_window(window) {
+                inner.push((client, RegionKind::Client));
+            }
+        }
+        // Smallest first, so the innermost control under the pointer wins.
+        inner.sort_by_key(|(bounds, _)| bounds.area());
+        for (bounds, kind) in inner {
+            if accepted.len() >= MAX_REGIONS {
+                break;
+            }
+            if bounds == window || accepted.iter().any(|(kept, _)| kept.contains(bounds)) {
+                continue;
+            }
+            accepted.push((bounds, kind));
+        }
+        accepted.push((window, RegionKind::Window));
+    }
+    accepted
+        .into_iter()
+        .map(|(bounds, kind)| Region {
+            x: bounds.left - origin.0,
+            y: bounds.top - origin.1,
+            width: (bounds.right - bounds.left) as u32,
+            height: (bounds.bottom - bounds.top) as u32,
+            kind,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
+        Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn client_area_within_the_border_tolerance_counts_as_the_window() {
+        let window = bounds(0, 0, 800, 600);
+        assert!(bounds(1, 1, 799, 599).same_as_window(window));
+        // A real title bar (30 px) makes the client area a region of its own.
+        assert!(!bounds(1, 30, 799, 599).same_as_window(window));
+    }
+
+    #[test]
+    fn controls_are_clipped_to_their_window_and_empty_ones_dropped() {
+        let window = bounds(100, 100, 300, 300);
+        assert_eq!(
+            bounds(50, 150, 200, 400).intersect(window),
+            Some(bounds(100, 150, 200, 300))
+        );
+        assert_eq!(bounds(0, 0, 50, 50).intersect(window), None);
+        assert!(window.contains(bounds(120, 120, 300, 300)));
+        assert!(!window.contains(bounds(90, 120, 200, 200)));
+    }
 }

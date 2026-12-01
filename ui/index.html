@@ -21,7 +21,7 @@
       </div>
       <section id="captureView" class="view capture-view" aria-labelledby="captureTitle">
         <header class="header title-bar" data-tauri-drag-region>
-          <svg class="icon brand-icon" width="24" height="24" aria-hidden="true"><use href="icons.svg#logo"></use></svg>
+          <img class="brand-icon" src="snippy-logo.svg" width="24" height="24" alt="" aria-hidden="true">
           <h1 id="captureTitle" class="wordmark" data-tauri-drag-region>Snippy</h1>
           <span class="spacer" data-tauri-drag-region></span>
           <button id="openFolderButton" class="btn subtle icon" type="button" title="Open captures folder" aria-label="Open captures folder">
@@ -66,7 +66,6 @@
               </select>
             </label>
             <kbd id="selectedHotkey" class="kbd"></kbd>
-            <span class="spacer"></span>
             <button id="newSnipButton" class="btn accent new-snip" type="button">
               <svg class="icon" width="16" height="16" aria-hidden="true"><use href="icons.svg#snip"></use></svg>
               <span>New snip</span>
@@ -145,7 +144,7 @@
               <div class="setting-row">
                 <div class="setting-copy">
                   <span id="versionLabel">Snippy</span>
-                  <span id="updateNote" class="description">Snippy checks for a new version when it starts.</span>
+                  <span id="updateNote" class="description">Snippy checks for a new version when it starts and every hour.</span>
                 </div>
                 <div class="row-controls">
                   <button id="installUpdateButton" class="btn accent" type="button" hidden>Update now</button>
@@ -206,7 +205,10 @@
               </div>
               <div class="divider"></div>
               <div class="setting-row">
-                <label for="magnifierSwitch">Magnifier in overlay</label>
+                <div class="setting-copy">
+                  <label for="magnifierSwitch">Pixel zoom while snipping</label>
+                  <span class="description">The magnifier next to the pointer, with its position and colour. C and T work either way.</span>
+                </div>
                 <input id="magnifierSwitch" class="switch" type="checkbox">
               </div>
             </div>

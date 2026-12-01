@@ -7,7 +7,9 @@ use tauri::window::Color;
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Foundation::{BOOL, HWND, POINT};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -25,6 +27,8 @@ pub const FLYOUT: &str = "flyout";
 
 /// Flyout size in logical pixels; scaled by the DPI of the monitor it appears on.
 const FLYOUT_SIZE: (i64, i64) = (384, 156);
+/// The update offer is a single row: the app name and version jump beside Later and Update.
+const UPDATE_FLYOUT_SIZE: (i64, i64) = (384, 92);
 const FLYOUT_MARGIN: i64 = 16;
 
 const DISABLE_CONTEXT_MENU: &str =
@@ -49,15 +53,19 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
     // so the app never scatters folders named after the bundle identifier.
     let profile = crate::config::local_data_dir().join("webview");
 
+    // Windows 11 draws the shadow and rounded corners of an undecorated window without a frame.
+    // Windows 10 only gives it a shadow with a 1 px frame in the accent colour, partly hidden
+    // under the page, so the main window has no shadow there.
+    let windows_11 = crate::screenclip::windows_build().is_some_and(|build| build >= 22000);
     let main = tauri::WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
         .title("Snippy")
         .theme(NATIVE_THEME)
         .background_color(BACKGROUND)
         .inner_size(560.0, 460.0)
         // The page draws its own title bar (ui/index.html); a fixed, non-maximizable window keeps
-        // that layout exact. The shadow restores the Windows 11 border and rounded corners.
+        // that layout exact. The shadow restores the Windows 11 rounded corners.
         .decorations(false)
-        .shadow(true)
+        .shadow(windows_11)
         .resizable(false)
         .maximizable(false)
         .center()
@@ -69,6 +77,9 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
         })
         .build()
         .map_err(|error| format!("Failed to create the main window: {error}"))?;
+    if windows_11 {
+        remove_border(&main);
+    }
     // Reopen on the screen it was last on (centred when that screen is gone).
     crate::placement::restore(&main);
 
@@ -122,6 +133,26 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
         Err(error) => log::warn!("Flyout window is unavailable: {error}"),
     }
     Ok(())
+}
+
+/// Drops the 1 px outline Windows 11 draws around the window, which follows the accent colour
+/// when "Show accent colour on title bars and window borders" is on. Shadow and corners stay.
+fn remove_border(window: &tauri::WebviewWindow) {
+    let Ok(raw) = window.hwnd() else {
+        return;
+    };
+    let none = DWMWA_COLOR_NONE;
+    // SAFETY: the window handle is live and the attribute value is a u32 of the size given.
+    if let Err(error) = unsafe {
+        DwmSetWindowAttribute(
+            HWND(raw.0),
+            DWMWA_BORDER_COLOR,
+            (&none as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    } {
+        log::warn!("Could not remove the window border: {error}");
+    }
 }
 
 fn disable_transitions(window: &tauri::WebviewWindow) {
@@ -312,6 +343,15 @@ pub fn hide_overlay(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 pub fn show_flyout(app: &tauri::AppHandle) -> Result<(), String> {
+    place_flyout(app, FLYOUT_SIZE)
+}
+
+/// Shows the flyout at the compact size of the update offer.
+pub fn show_update_flyout(app: &tauri::AppHandle) -> Result<(), String> {
+    place_flyout(app, UPDATE_FLYOUT_SIZE)
+}
+
+fn place_flyout(app: &tauri::AppHandle, size: (i64, i64)) -> Result<(), String> {
     let Some(flyout) = app.get_webview_window(FLYOUT) else {
         log::warn!("Flyout was not created; skipping capture notification");
         return Ok(());
@@ -342,8 +382,8 @@ pub fn show_flyout(app: &tauri::AppHandle) -> Result<(), String> {
         dpi_x = 96;
         dpi_y = 96;
     }
-    let width = FLYOUT_SIZE.0 * i64::from(dpi_x) / 96;
-    let height = FLYOUT_SIZE.1 * i64::from(dpi_y) / 96;
+    let width = size.0 * i64::from(dpi_x) / 96;
+    let height = size.1 * i64::from(dpi_y) / 96;
     let margin = FLYOUT_MARGIN * i64::from(dpi_x) / 96;
     let x = i64::from(info.rcWork.right) - width - margin;
     let y = i64::from(info.rcWork.bottom) - height - margin;
@@ -456,6 +496,7 @@ pub fn show_main(app: &tauri::AppHandle) -> Result<(), String> {
     let main = app
         .get_webview_window(MAIN)
         .ok_or_else(|| "Main window is unavailable".to_owned())?;
+    crate::placement::keep_on_screen(&main);
     main.show()
         .map_err(|error| format!("Failed to show main window: {error}"))?;
     main.unminimize()

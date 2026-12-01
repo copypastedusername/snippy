@@ -3,6 +3,10 @@
 //! Creating and deleting the task go through `schtasks` (an elevated copy of it when the task runs
 //! with the highest privileges); reading, running and repointing it go through `task_scheduler`.
 //!
+//! A standard (non-administrator) account gets a plain task even with "Run as administrator" on:
+//! Windows gives such an account no administrator token, so "highest privileges" would change
+//! nothing, and an elevated start could only run as another account.
+//!
 //! Where Windows refuses to create the task for a standard user (school and office PCs often
 //! forbid new scheduled tasks), Snippy starts through the user's `Run` registry value instead.
 //! That entry never runs elevated; with "Run as administrator" on, the started copy asks for
@@ -151,7 +155,7 @@ pub fn follow_privilege_setting(
     if !has_run_entry && logon_task()? == LogonTask::Missing {
         return Ok(());
     }
-    let elevated = run_as_admin()?;
+    let elevated = run_as_admin()? && elevation::can_run_as_administrator();
     if has_run_entry && !elevated {
         // The Run entry already starts Snippy without elevation.
         return Ok(());
@@ -197,6 +201,7 @@ pub fn set_enabled(enabled: bool, elevated: bool) -> Result<(), String> {
 /// Registers the logon task; when Windows refuses it (a policy, or no administrator to approve an
 /// elevated one), falls back to the `Run` entry. Only one of the two is left in place.
 fn enable(elevated: bool) -> Result<(), String> {
+    let elevated = elevated && elevation::can_run_as_administrator();
     match enable_autostart(elevated) {
         Ok(()) => {
             if let Err(error) = remove_run_entry() {
@@ -215,8 +220,8 @@ fn enable(elevated: bool) -> Result<(), String> {
 
 fn enable_autostart(elevated: bool) -> Result<(), String> {
     let definition = task_definition(&current_exe()?, elevated)?;
-    // Kept open (and so locked against writes) until schtasks has read it: an elevated schtasks
-    // must not read a definition another process could swap in between.
+    // Kept open read-only (and so locked against writes) until schtasks has read it: an elevated
+    // schtasks must not read a definition another process could swap in between.
     let (file, _lock) = write_definition(&definition)?;
     let file_argument = file.to_string_lossy().into_owned();
 
@@ -306,8 +311,12 @@ fn console_text(bytes: &[u8]) -> String {
 
 /// Writes the definition to a new file and returns it with the handle that keeps it locked: other
 /// processes may read it (schtasks must) but not write, rename or delete it while it is open.
+///
+/// schtasks refuses a file that any process holds open for writing ("being used by another
+/// process"), so the file is written, closed, reopened read-only and checked byte for byte; a
+/// change in between is caught there.
 fn write_definition(definition: &str) -> Result<(PathBuf, std::fs::File), String> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
     // Task Scheduler only accepts UTF-16LE with a BOM for /XML definitions.
@@ -330,7 +339,22 @@ fn write_definition(definition: &str) -> Result<(PathBuf, std::fs::File), String
     file.write_all(&bytes)
         .and_then(|()| file.flush())
         .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
-    Ok((path, file))
+    drop(file);
+    let mut locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .map_err(|error| format!("Failed to reopen {}: {error}", path.display()))?;
+    let mut written = Vec::with_capacity(bytes.len());
+    locked
+        .read_to_end(&mut written)
+        .map_err(|error| format!("Failed to read back {}: {error}", path.display()))?;
+    if written != bytes {
+        drop(locked);
+        let _ = std::fs::remove_file(&path);
+        return Err("The logon task definition changed on disk before it was registered".into());
+    }
+    Ok((path, locked))
 }
 
 fn task_definition(executable: &Path, elevated: bool) -> Result<String, String> {
@@ -419,7 +443,9 @@ fn escape_xml(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{console_text, escape_xml, is_same_file, schtasks, task_definition};
+    use super::{
+        console_text, escape_xml, is_same_file, schtasks, task_definition, write_definition,
+    };
 
     #[test]
     fn console_output_is_read_in_the_oem_code_page() {
@@ -489,6 +515,38 @@ mod tests {
         repointed.unwrap_or_else(|error| panic!("{error}"));
         let reread = reread.unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(reread.and_then(|task| task.program).as_deref(), Some(moved));
+    }
+
+    #[test]
+    fn a_written_definition_is_readable_but_locked_against_writers() {
+        let (path, lock) = write_definition("<Task/>").unwrap_or_else(|error| panic!("{error}"));
+        let read = std::fs::read(&path);
+        let write = std::fs::OpenOptions::new().write(true).open(&path);
+        drop(lock);
+        let _ = std::fs::remove_file(&path);
+        let mut expected = vec![0xFF, 0xFE];
+        expected.extend("<Task/>".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(read.unwrap_or_else(|error| panic!("{error}")), expected);
+        assert!(
+            write.is_err(),
+            "a writer got in while the definition was locked"
+        );
+    }
+
+    #[test]
+    #[ignore = "creates and deletes a scheduled task"]
+    fn schtasks_registers_a_definition_while_it_is_locked() {
+        let name = format!("SnippyXmlProbe-{}", std::process::id());
+        let definition = task_definition(Path::new(r"C:\Temp\snippy-probe.exe"), false)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let (path, lock) = write_definition(&definition).unwrap_or_else(|error| panic!("{error}"));
+        let file = path.to_string_lossy().into_owned();
+        let created = schtasks(&["/Create", "/TN", &name, "/XML", &file, "/F"]);
+        drop(lock);
+        let _ = std::fs::remove_file(&path);
+        let _ = schtasks(&["/Delete", "/TN", &name, "/F"]);
+        let created = created.unwrap_or_else(|error| panic!("{error}"));
+        assert!(created.status.success(), "{created:?}");
     }
 
     #[test]

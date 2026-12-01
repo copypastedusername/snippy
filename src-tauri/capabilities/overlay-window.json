@@ -13,6 +13,9 @@
     "allow-overlay-ready",
     "allow-finish-rect",
     "allow-finish-freeform",
+    "allow-finish-colour",
+    "allow-finish-drawn",
+    "allow-finish-scan",
     "allow-finish-window",
     "allow-finish-monitor"
   ]

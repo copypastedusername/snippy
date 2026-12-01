@@ -3,21 +3,41 @@
 A portable screenshot tool for Windows 10 and 11: one `snippy.exe`, no installer.
 
 - Rectangle, free-form, window and full-screen snips over a frozen copy of the screen, with a
-  pixel magnifier and an optional delay
+  pixel magnifier and an optional delay; switch with `R`, `F`, `W`, `S` while choosing
+- Draw before you keep it: pen, marker, arrows, boxes, text and pixelate right on the selection
+- Read text and QR codes: press `T` and the text in the area goes to the clipboard; the editor and
+  a recent snip's right-click menu (Quick actions) read them too
+- Colour picker: press `C` to copy the colour under the pointer as hex, with RGB and HSL shown
 - Can take over **Win+Shift+S** and **Print Screen** from the built-in Snipping Tool
 - Saves PNG or JPEG, copies to the clipboard, keeps a list of recent snips
 - A short preview after each snip (3, 5 or 10 seconds, or off), or Windows notifications instead
 - An editor: pen, highlighter, arrows, lines, shapes, text, emoji, pixelate, crop
 - Text recognition with the OCR engine built into Windows; nothing is downloaded
 - Updates itself from signed releases of this repository
-- Dark theme, tray icon, optional snip sound, remembers which screen its window was on
+- About 5 MB, one file
+- Dark theme, tray icon, optional snip sound, remembers where its window was (centred again when that screen is gone)
 
 <p align="center">
   <img src="docs/screenshots/main.png" width="49%" alt="Snippy's main window with recent snips">
   <img src="docs/screenshots/settings.png" width="49%" alt="Snippy's settings">
 </p>
 
+![The snip overlay: the mode bar on top, a selection with Draw on and its tool bar, a pen line, a box, an arrow and a pixelated part](docs/screenshots/overlay.png)
+
 ![The editor with a highlight, a frame, an arrow, a caption and emoji on a code screenshot](docs/screenshots/editor.png)
+
+## Why Snippy
+
+- **Nothing leaves your PC.** Snips are saved where you choose and copied to the clipboard; there
+  is no upload, no account and no cloud link. Lightshot's upload button puts screenshots on its
+  public servers; Snippy has no server to send them to.
+- **Small and simple.** One portable exe of about 5 MB with the settings a screenshot tool needs,
+  not ShareX's hundreds of options and upload targets.
+- **Everything in the overlay.** Pick the mode, read text or a QR code, copy a colour or draw on the
+  selection without opening another window. Snipaste and the Windows Snipping Tool do parts of
+  this; Snippy does it in one place.
+- **Text recognition built in.** Snippy uses the OCR engine that comes with Windows, so nothing is
+  downloaded and it works offline.
 
 ## Download
 
@@ -41,8 +61,15 @@ Windows" remembers the exe's current path: after moving the exe, turn that optio
 Hotkeys can be changed in Settings. A hotkey needs Ctrl, Shift or Alt, except F1–F24, Print Screen,
 Pause and Scroll Lock, which may be used alone.
 
-While choosing an area, `1`–`4` switch between rectangle, free-form, window and full-screen,
-`Ctrl+A` selects the whole monitor in rectangle mode, `Enter` takes the snip, and `Escape` or a
+While choosing an area, `R`, `F`, `W` and `S` (or `1`–`4`) switch between rectangle (region),
+free-form, window and full-screen; the keys work in any keyboard layout. `C` copies the colour under
+the pointer as hex (the preview shows RGB and HSL too). `T` reads the area (the selection, or the
+window or screen under the pointer): QR codes are decoded, otherwise the text is recognised, and the
+result goes to the clipboard. `D` turns on **Draw**: a rectangle then stays open after the drag, with
+pen `P` (the default), marker `H`, arrow `A`, box `R`, text `T` and pixelate `B` (which blurs the
+drawing under it too), `Ctrl+Z` to undo and `Enter`
+to keep it with the drawing. The mode bar scales to the monitor (about a third of its width) and
+steps aside while `Shift`, `Alt` or `Ctrl` is held. `Ctrl+A` selects the whole monitor in rectangle mode, `Enter` takes the snip, and `Escape` or a
 right-click cancels. In window mode, `Tab` and `Shift+Tab` step through windows stacked under the
 pointer. While dragging a rectangle:
 
@@ -51,7 +78,15 @@ pointer. While dragging a rectangle:
 - `Alt` snaps the sides to the nearest edges on screen: window borders, panels, buttons, the edge of
   a picture, including soft and coloured edges and edges that cover only part of a side. The reach
   grows with the display scale (10 px at 100 %), a snapped side is drawn thicker and holds its edge
-  until you clearly move away, and sides with no clear edge nearby stay where you put them.
+  until you clearly move away, and sides with no clear edge nearby stay where you put them. The two
+  sides at the corner where the drag started look further inward (up to 48 px at 100 %, at most a
+  third of the selection), so a drag started just outside an object still finds its top and left
+  border.
+- `Alt` without dragging highlights what is under the pointer, as ShareX does: the innermost
+  control of a window (a button, a panel, a browser's page area), the window's content or the
+  whole window. Click (without moving) to snip exactly that rectangle. Apps that draw everything
+  themselves (Chrome's tabs, Electron and most modern apps) expose no controls, so there only the
+  page area, the content and the window are offered.
 - `Alt+Shift` keeps the proportion and snaps the moving corner's sides only to edges that keep it
   exact.
 
@@ -97,7 +132,13 @@ shapes and text. Tool settings are remembered.
 
 **Find text** reads everything the editor shows, your own marks included: select words with the
 mouse and press `Ctrl+C`, or use Copy all text. Languages are the OCR languages installed in
-Windows; "Auto" picks one that also reads Latin text.
+Windows. "Auto" (also used by `T` in the overlay) reads with English and, when one is installed,
+a language in another script such as Russian, and takes each line from the engine that suits it:
+the Russian engine misreads English (`I` as `l`, `300` as `ЗОО`), and the English one cannot read
+Cyrillic. QR codes in the picture are decoded as well, listed first, and included in Copy all text.
+
+A recent snip's right-click menu has **Quick actions**: Scan QR code and Scan for text copy what
+they find to the clipboard without opening the editor.
 
 `Ctrl+C` copies the image, `Ctrl+S` saves a copy next to the original, `Ctrl+Shift+S` saves as,
 `Ctrl+Z` / `Ctrl+Y` undo and redo, `Ctrl` + mouse wheel zooms.
@@ -106,12 +147,13 @@ Windows; "Auto" picks one that also reads Latin text.
 
 | Setting | What it does |
 |---|---|
-| Run as administrator | Keeps hotkeys working over elevated apps and full-screen games. With "Start with Windows" on, Snippy starts elevated silently; otherwise Windows asks every time. |
+| Run as administrator | Keeps hotkeys working over elevated apps and full-screen games. With "Start with Windows" on, Snippy starts elevated silently; otherwise Windows asks every time. On a standard (non-administrator) account it does not apply: Windows could only elevate Snippy as another account, so Snippy runs normally and never asks. |
 | Show preview after capture | How long the preview stays on screen: 3, 5 or 10 seconds, or off. |
 | Use Windows notifications | Announces snips (and updates) as Windows notifications with Edit / Show in folder buttons. Windows decides how long they stay on screen. |
 | File name pattern | Date and time tokens: `%Y` year, `%m` month, `%d` day, `%H` hour, `%M` minute, `%S` second. |
 | Sound when snipping | Off by default. "Camera shutter" is built in; Click, High click, Tick and Ding are Windows' own UI sounds, re-pitched. Follows the "System sounds" volume. |
-| Check for updates automatically | Checks at start and every few hours and offers a new version the same way snips are announced. |
+| Check for updates automatically | Checks 20 seconds after start, then every hour (10 minutes after a failed check), and offers a new version the same way snips are announced. A missed offer stays in the tray menu as "Update to Snippy …". |
+| Pixel zoom while snipping | Shows the magnifier next to the pointer with its position and colour. Turn it off for a plain crosshair; `C` and `T` work either way. |
 
 The main window reopens where it was last, on the same screen; if that screen is gone, it opens in
 the centre.
@@ -176,10 +218,7 @@ For development:
 ```powershell
 cd src-tauri
 cargo run
-cargo test
 ```
-
-The selection helpers in `ui/scripts/snap.js` have their own tests: `npm run test:ui` (Node 18+).
 
 To keep build output on another drive, set `$env:CARGO_TARGET_DIR` before building.
 
@@ -213,7 +252,7 @@ To keep build output on another drive, set `$env:CARGO_TARGET_DIR` before buildi
 | `src-tauri/src/commands.rs` | The commands the UI calls. |
 | `src-tauri/src/tray.rs` | Tray icon and menu. |
 | `src-tauri/src/winreg.rs` | Small registry helpers (current user only). |
-| `src-tauri/icons/icon.png` | Source of the app and tray icon; the other files in `icons/` are generated from it. |
+| `src-tauri/icons/icon.png` | Source of the app and tray icon (1024×1024). |
 | `ui/index.html`, `ui/scripts/main.js`, `ui/styles/main.css` | Main panel and settings. |
 | `ui/overlay.html`, `ui/scripts/overlay.js`, `ui/styles/overlay.css` | The area-selection overlay. |
 | `ui/scripts/snap.js` | Rectangle drags: proportions (Shift) and snapping to edges and windows (Alt). |
@@ -223,13 +262,13 @@ To keep build output on another drive, set `$env:CARGO_TARGET_DIR` before buildi
 | `ui/scripts/ui-kit.js` | Icon helper and the context menu. |
 | `ui/icons.svg` | UI icons, one `<symbol>` per glyph. |
 | `scripts/build-release.ps1` | Release build (`npm run build`). |
-| `docs/contract.md` | The contract between the Rust backend and the UI. |
 
 UI icons sit on a 20×20 grid with a 1.5 px round stroke; add one as a new `<symbol id="…">` in
-`ui/icons.svg` and use it with `<use href="icons.svg#name">` or `spriteIcon(name)`. After replacing
-`src-tauri/icons/icon.png` (1024×1024), regenerate the other icons with
-`npm run tauri -- icon src-tauri/icons/icon.png -o src-tauri/icons` and delete the `android` and
-`ios` folders it also writes.
+`ui/icons.svg` and use it with `<use href="icons.svg#name">` or `spriteIcon(name)`. The 16–64 px
+frames of `src-tauri/icons/icon.ico`, `32x32.png` and `Square30x30Logo.png` are drawn separately so
+they stay sharp; `npm run tauri -- icon src-tauri/icons/icon.png -o src-tauri/icons` regenerates
+every file from `icon.png` and replaces them with scaled-down copies (it also writes `android` and
+`ios` folders to delete).
 
 ### Security notes
 
@@ -241,5 +280,12 @@ UI icons sit on a 20×20 grid with a 1.5 px round stroke; add one as a new `<sym
   command list in `src-tauri/build.rs`); pages may listen for the backend's events but not send any.
 - Registry writes go to the current user only. "Start with Windows" runs Snippy with the highest
   privileges only when "Run as administrator" is on; the task definition is written to a new file
-  that stays locked against changes until Task Scheduler has read it.
+  that is reopened read-only, checked and kept locked against changes until Task Scheduler has
+  read it.
 - Updates are verified as described above before anything is replaced.
+
+## Fonts
+
+Snippy's interface uses [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (Latin and
+Cyrillic, weights 400 to 700), bundled so it works offline and licensed under the SIL Open Font
+License 1.1; the licence is in `ui/fonts/OFL.txt`.

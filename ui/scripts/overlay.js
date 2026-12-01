@@ -14,9 +14,11 @@ const LOUPE_OFFSET = 16;
 const LOUPE_ZOOM = 8;
 // Coordinates and colour sit in a label under the circle, where nothing crops them.
 const LOUPE_LABEL_GAP = 6;
-const LOUPE_LABEL_HEIGHT = 22;
+const LOUPE_LABEL_HEIGHT = 38;
 const LOUPE_HEIGHT = LOUPE_SIZE + LOUPE_LABEL_GAP + LOUPE_LABEL_HEIGHT;
 const BADGE_GAP = 8;
+/** A press that moves less than this (frame pixels) is a click: with Alt it takes the region. */
+const ALT_CLICK_SLOP = 3;
 
 const state = {
   meta: null,
@@ -46,6 +48,9 @@ const state = {
   freeformPoints: [],
   hoveredWindow: null,
   hoveredMonitor: null,
+  // Rectangle mode with Alt held and no drag: the region under the pointer (snap.js regionAt).
+  altHeld: false,
+  altHover: null,
   showMagnifier: true,
   inFlight: false,
   animationFrame: 0,
@@ -208,27 +213,71 @@ function preferredMonitor() {
     ?? null;
 }
 
+/** The mode bar takes this share of its monitor's width, so it looks the same on every screen. */
+const TOOLBAR_SHARE = 0.35;
+/** ...but only ever smaller than its natural size, never below this (still readable on a laptop). */
+const TOOLBAR_MIN_SCALE = 0.75;
+const TOOLBAR_MAX_SCALE = 1;
+
+function toolbarScale(monitor) {
+  const monitorWidth = monitor.width / state.metrics.sx;
+  const natural = toolbar.offsetWidth;
+  if (!natural) return 1;
+  return clamp((monitorWidth * TOOLBAR_SHARE) / natural, TOOLBAR_MIN_SCALE, TOOLBAR_MAX_SCALE);
+}
+
 function positionToolbar(monitor = preferredMonitor()) {
   if (!monitor || !state.meta) {
     return;
   }
 
   const { rect, sx, sy } = state.metrics;
+  const scale = toolbarScale(monitor);
+  toolbar.style.transform = `translateX(-50%) scale(${scale.toFixed(3)})`;
   const monitorCenter = rect.left + (monitor.x + monitor.width / 2) / sx;
-  const monitorTop = rect.top + monitor.y / sy + 18;
-  const halfWidth = toolbar.offsetWidth / 2;
+  const monitorTop = rect.top + monitor.y / sy + 18 * scale;
+  const halfWidth = (toolbar.offsetWidth * scale) / 2;
   const viewportLeft = rect.left + halfWidth + 4;
   const viewportRight = rect.left + rect.width - halfWidth - 4;
 
   toolbar.style.left = String(clamp(monitorCenter, viewportLeft, viewportRight)) + 'px';
   toolbar.style.top = String(
-    clamp(monitorTop, rect.top + 4, rect.top + rect.height - toolbar.offsetHeight - 4),
+    clamp(monitorTop, rect.top + 4, rect.top + rect.height - toolbar.offsetHeight * scale - 4),
   ) + 'px';
 }
 
 function updateHover(point) {
   state.hoveredWindow = state.mode === 'window' ? firstWindowAt(point) : null;
   state.hoveredMonitor = monitorAt(point);
+  updateAltHover();
+}
+
+/** A press that has not moved yet (a click), measured from where the drag started. */
+function dragIsClick() {
+  return Boolean(state.dragStart && state.pointerEdge)
+    && Math.abs(state.pointerEdge.x - state.dragStart.x) < ALT_CLICK_SLOP
+    && Math.abs(state.pointerEdge.y - state.dragStart.y) < ALT_CLICK_SLOP;
+}
+
+/**
+ * Alt + hover in rectangle mode offers the control, window content or window under the pointer.
+ * While a press has not moved, the offer stays; once it turns into a drag, the drag wins.
+ */
+function updateAltHover() {
+  if (state.mode !== 'rectangle' || !state.altHeld || !state.pointerImage) {
+    state.altHover = null;
+    return;
+  }
+  if (isDragging()) {
+    if (!dragIsClick()) state.altHover = null;
+    return;
+  }
+  state.altHover = regionAt(state.meta?.regions, state.pointerImage);
+}
+
+function regionLabel(region) {
+  const kind = { control: 'Control', client: 'Window content', window: 'Window' }[region.kind] ?? 'Area';
+  return String(region.width) + ' × ' + String(region.height) + ' · ' + kind;
 }
 
 /** The rectangle being dragged: proportional with Shift, snapped to edges with Alt (snap.js). */
@@ -687,25 +736,32 @@ function drawMagnifier(selectionBadge) {
   drawLoupeLabel(centerX, position.y + LOUPE_SIZE + LOUPE_LABEL_GAP);
 }
 
-/** "x, y  #RRGGBB" in a pill centred under the magnifier, with a swatch of the pixel's colour. */
+/**
+ * "x, y  #RRGGBB" in a card centred under the magnifier, with a swatch of the pixel's colour and
+ * the C / T keys below it.
+ */
 function drawLoupeLabel(centerX, top) {
   const colour = pixelHex(state.pointerImage);
   const text = `${state.pointerImage.x}, ${state.pointerImage.y}  ${colour}`;
+  const hint = 'C copy colour · T read text';
   const swatch = 10;
   context.save();
   setCssDrawingSpace();
   context.font = '11px "Segoe UI Variable Text", "Segoe UI", sans-serif';
-  const width = Math.ceil(context.measureText(text).width) + swatch + 24;
+  const width = Math.ceil(Math.max(
+    context.measureText(text).width + swatch + 6,
+    context.measureText(hint).width,
+  )) + 24;
   const screenWidth = state.metrics.rect.width;
   const left = clamp(Math.round(centerX - width / 2), 2, Math.max(2, screenWidth - width - 2));
   context.beginPath();
-  context.roundRect(left + 0.5, top + 0.5, width - 1, LOUPE_LABEL_HEIGHT - 1, LOUPE_LABEL_HEIGHT / 2);
+  context.roundRect(left + 0.5, top + 0.5, width - 1, LOUPE_LABEL_HEIGHT - 1, 10);
   context.fillStyle = 'rgba(32, 32, 32, 0.94)';
   context.fill();
   context.strokeStyle = 'rgba(255, 255, 255, 0.16)';
   context.lineWidth = 1;
   context.stroke();
-  const middle = top + LOUPE_LABEL_HEIGHT / 2;
+  const middle = top + 11;
   context.fillStyle = colour;
   context.fillRect(left + 10, middle - swatch / 2, swatch, swatch);
   context.strokeStyle = 'rgba(255, 255, 255, 0.5)';
@@ -714,6 +770,8 @@ function drawLoupeLabel(centerX, top) {
   context.textAlign = 'left';
   context.textBaseline = 'middle';
   context.fillText(text, left + 10 + swatch + 6, middle + 0.5);
+  context.fillStyle = 'rgba(255, 255, 255, 0.6)';
+  context.fillText(hint, left + 10, top + 27.5);
   context.restore();
 }
 
@@ -732,8 +790,15 @@ function redraw() {
 
   let selectionBadge = null;
 
-  if (state.mode === 'rectangle' && state.rectangle) {
+  if (state.mode === 'rectangle' && state.altHover && (!state.rectangle || dragIsClick())) {
+    revealRectangle(state.altHover);
+    drawWindowBorder(state.altHover);
+    selectionBadge = layoutSelectionBadge(state.altHover, regionLabel(state.altHover));
+    drawBadge(selectionBadge);
+  } else if (state.mode === 'rectangle' && state.rectangle) {
     revealRectangle(state.rectangle);
+    // Marks go on the bare picture, before the border and badge, so pixelate never picks them up.
+    OverlayDraw.paint(context);
     drawSelectionBorder(state.rectangle);
     selectionBadge = layoutSelectionBadge(state.rectangle, rectangleBadgeText(state.rectangle));
     drawBadge(selectionBadge);
@@ -760,8 +825,10 @@ function redraw() {
     ));
   }
 
-  drawCrosshair();
-  drawMagnifier(selectionBadge);
+  if (!OverlayDraw.isActive()) {
+    drawCrosshair();
+    drawMagnifier(selectionBadge);
+  }
 }
 
 function releasePointer(pointerId) {
@@ -771,6 +838,7 @@ function releasePointer(pointerId) {
 }
 
 function clearSelection() {
+  OverlayDraw.reset();
   releasePointer(state.dragPointerId);
   releasePointer(state.clickPointerId);
   state.dragPointerId = null;
@@ -806,6 +874,29 @@ function setMode(nextMode) {
   updateModeControls();
   positionToolbar();
   requestRedraw();
+}
+
+/** Keeps a selection drawn on in the overlay: its flattened pixels go to Snippy as raw RGBA. */
+async function finishDrawn(rectangle, drawn) {
+  if (!drawn) {
+    finishRectangle(rectangle);
+    return;
+  }
+  if (state.inFlight) return;
+  setInFlight(true);
+  try {
+    await invoke('finish_drawn', drawn.pixels, {
+      headers: {
+        'snippy-session': String(state.meta?.session),
+        'snippy-width': String(drawn.width),
+        'snippy-height': String(drawn.height),
+      },
+    });
+  } catch (error) {
+    console.error('finish_drawn failed:', error);
+    setInFlight(false);
+    requestRedraw();
+  }
 }
 
 function setInFlight(value) {
@@ -903,6 +994,19 @@ function finishFreeform(points) {
   });
 }
 
+/** The area T reads: the selection, the window or screen under the pointer. */
+function scanArea() {
+  if (state.mode === 'rectangle') {
+    const rectangle = state.altHover && (!state.rectangle || dragIsClick()) ? state.altHover : state.rectangle;
+    return rectangle && rectangle.width > 0 && rectangle.height > 0 ? rectangle : null;
+  }
+  if (state.mode === 'freeform') {
+    return state.freeformPoints.length < 3 ? null : freeformBounds(state.freeformPoints);
+  }
+  if (state.mode === 'window') return state.hoveredWindow;
+  return state.hoveredMonitor;
+}
+
 function finishHoveredTarget() {
   if (state.mode === 'window' && state.hoveredWindow) {
     void finishCapture('finish_window', { windowId: state.hoveredWindow.id });
@@ -918,6 +1022,7 @@ function updatePointer(event) {
   state.pointerImage = toImage(event);
   state.pointerEdge = toEdge(event);
   state.pointerCss = toCanvasCss(event);
+  state.altHeld = event.altKey;
   updateHover(state.pointerImage);
 }
 
@@ -928,6 +1033,11 @@ canvas.addEventListener('pointerdown', (event) => {
 
   event.preventDefault();
   updatePointer(event);
+
+  if (OverlayDraw.pointerDown(state.pointerImage, event)) {
+    canvas.setPointerCapture(event.pointerId);
+    return;
+  }
 
   if (state.mode === 'rectangle' || state.mode === 'freeform') {
     clearSelection();
@@ -954,6 +1064,9 @@ document.addEventListener('pointermove', (event) => {
   }
 
   updatePointer(event);
+  if (OverlayDraw.pointerMove(state.pointerImage)) {
+    return;
+  }
 
   if (event.pointerId === state.dragPointerId && state.dragStart) {
     if (state.mode === 'rectangle') {
@@ -976,6 +1089,11 @@ canvas.addEventListener('pointerup', (event) => {
   if (state.inFlight || !state.meta || !event.isPrimary) {
     return;
   }
+  if (OverlayDraw.isActive()) {
+    updatePointer(event);
+    OverlayDraw.pointerUp();
+    return;
+  }
 
   updatePointer(event);
 
@@ -983,13 +1101,23 @@ canvas.addEventListener('pointerup', (event) => {
     releasePointer(state.dragPointerId);
     state.dragPointerId = null;
 
-    if (state.mode === 'rectangle' && state.dragStart) {
+    if (state.mode === 'rectangle' && state.dragStart && state.altHover && dragIsClick()) {
+      // Alt + click: the control, window content or window under the pointer, exactly.
+      const region = state.altHover;
+      state.dragKeys = { alt: false, shift: false };
+      state.dragMemory = null;
+      state.dragInfo = null;
+      state.altHover = null;
+      state.rectangle = { x: region.x, y: region.y, width: region.width, height: region.height };
+      if (!OverlayDraw.begin(sanitizeRectangle(state.rectangle))) finishRectangle(state.rectangle);
+    } else if (state.mode === 'rectangle' && state.dragStart) {
       state.dragKeys = { alt: event.altKey, shift: event.shiftKey };
       state.rectangle = dragRectangle(state.pointerEdge);
       state.dragKeys = { alt: false, shift: false };
       state.dragMemory = null;
       state.dragInfo = null;
-      finishRectangle(state.rectangle);
+      // With Draw on, the selection stays open for marks; otherwise it is kept right away.
+      if (!OverlayDraw.begin(sanitizeRectangle(state.rectangle))) finishRectangle(state.rectangle);
     } else if (state.mode === 'freeform') {
       const previous = state.freeformPoints[state.freeformPoints.length - 1];
       if (!previous || previous.x !== state.pointerEdge.x || previous.y !== state.pointerEdge.y) {
@@ -1030,6 +1158,10 @@ function updateSnapping(event) {
   if (event.key === 'Alt') {
     // Alt alone would otherwise hand the keyboard to the (invisible) window menu.
     event.preventDefault();
+    state.altHeld = event.type === 'keydown';
+    const before = state.altHover;
+    updateAltHover();
+    if (state.altHover !== before) requestRedraw();
   }
   if (state.mode !== 'rectangle' || !isDragging() || !state.dragStart || !state.pointerEdge) {
     return;
@@ -1041,9 +1173,35 @@ function updateSnapping(event) {
 
 document.addEventListener('keyup', updateSnapping);
 
+// Alt released while the overlay was not focused never reaches keyup.
+/**
+ * Shift, Alt and Ctrl change what a drag does (proportion, snapping, Alt + hover); while one is
+ * held the mode bar steps aside, so it never covers what is being snapped to.
+ */
+function updateToolbarHold(event) {
+  toolbar.classList.toggle('is-held', event.shiftKey || event.altKey || event.ctrlKey);
+}
+
+document.addEventListener('keydown', updateToolbarHold);
+document.addEventListener('keyup', updateToolbarHold);
+// A key released outside the overlay never sends keyup; the next pointer move tells.
+document.addEventListener('pointermove', updateToolbarHold);
+
+window.addEventListener('blur', () => {
+  toolbar.classList.remove('is-held');
+  if (!state.altHeld && !state.altHover) return;
+  state.altHeld = false;
+  state.altHover = null;
+  requestRedraw();
+});
+
 document.addEventListener('keydown', (event) => {
   updateSnapping(event);
   if (event.repeat || state.inFlight) {
+    return;
+  }
+
+  if (OverlayDraw.key(event)) {
     return;
   }
 
@@ -1066,15 +1224,42 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
+  // R / F / W / S (region, free-form, window, screen) or 1–4 switch the mode. Physical keys, so
+  // they work in any keyboard layout (R is К on a Russian one).
   const keyboardModes = {
-    1: 'rectangle',
-    2: 'freeform',
-    3: 'window',
-    4: 'fullscreen',
+    Digit1: 'rectangle', Numpad1: 'rectangle', KeyR: 'rectangle',
+    Digit2: 'freeform', Numpad2: 'freeform', KeyF: 'freeform',
+    Digit3: 'window', Numpad3: 'window', KeyW: 'window',
+    Digit4: 'fullscreen', Numpad4: 'fullscreen', KeyS: 'fullscreen',
   };
-  if (keyboardModes[event.key]) {
+  const modeKey = event.ctrlKey || event.altKey || event.metaKey ? null : event.code;
+  if (modeKey && keyboardModes[modeKey]) {
     event.preventDefault();
-    setMode(keyboardModes[event.key]);
+    setMode(keyboardModes[modeKey]);
+    return;
+  }
+
+  if (modeKey === 'KeyD') {
+    event.preventDefault();
+    document.getElementById('drawToggle').click();
+    return;
+  }
+
+  // C copies the colour under the pointer; T copies the text or QR codes in the area.
+  if (modeKey === 'KeyC' && state.pointerImage) {
+    event.preventDefault();
+    void finishCapture('finish_colour', { x: state.pointerImage.x, y: state.pointerImage.y });
+    return;
+  }
+  if (modeKey === 'KeyT') {
+    event.preventDefault();
+    const area = scanArea() && sanitizeRectangle(scanArea());
+    if (area && area.width > 0 && area.height > 0) {
+      releasePointer(state.dragPointerId);
+      state.dragPointerId = null;
+      state.dragStart = null;
+      void finishCapture('finish_scan', area);
+    }
     return;
   }
 
@@ -1119,6 +1304,20 @@ for (const button of modeButtons) {
 
 closeButton.addEventListener('click', cancelSnip);
 
+// A mouse click on a bar button must not leave it focused: the overlay window is hidden and shown
+// again for the next snip, and Chromium then draws the focus ring on that button. Keyboard use
+// (Tab, Enter: a click with detail 0) keeps its focus.
+toolbar.addEventListener('click', (event) => {
+  if (event.detail > 0) event.target.closest('button')?.blur();
+});
+
+/** Nothing in the overlay keeps focus from the previous snip. */
+function dropFocus() {
+  if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+    document.activeElement.blur();
+  }
+}
+
 window.addEventListener('resize', () => {
   updateCanvasMetrics();
   positionToolbar();
@@ -1142,6 +1341,8 @@ async function loadConfig() {
 /** Drops the frame copies while the overlay is hidden; a pending refresh becomes stale. */
 function releaseFrame() {
   state.refreshSequence += 1;
+  toolbar.classList.remove('is-held');
+  dropFocus();
   clearSelection();
   state.frameCanvas = null;
   state.snapFrame = null;
@@ -1154,6 +1355,7 @@ function releaseFrame() {
 }
 
 async function refreshOverlay(isInitialLoad = false) {
+  dropFocus();
   const sequence = state.refreshSequence + 1;
   state.refreshSequence = sequence;
 
@@ -1189,6 +1391,7 @@ async function refreshOverlay(isInitialLoad = false) {
       height,
       monitors: meta.monitors ?? [],
       windows: meta.windows ?? [],
+      regions: meta.regions ?? [],
     };
     state.frameCanvas = nextFrame;
     state.framePixels = imageData.data;
@@ -1204,6 +1407,8 @@ async function refreshOverlay(isInitialLoad = false) {
     state.pointerImage = null;
     state.pointerCss = null;
     state.hoveredWindow = null;
+    state.altHeld = false;
+    state.altHover = null;
     state.hoveredMonitor = state.meta.monitors.find((monitor) => monitor.primary)
       ?? state.meta.monitors[0]
       ?? null;
@@ -1257,4 +1462,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     refreshOverlay(true),
     loadConfig(),
   ]);
+});
+
+OverlayDraw.init({
+  state,
+  requestRedraw,
+  barScale: () => {
+    const monitor = preferredMonitor();
+    return monitor ? toolbarScale(monitor) : 1;
+  },
+  keep: (rectangle, drawn) => { void finishDrawn(rectangle, drawn); },
 });

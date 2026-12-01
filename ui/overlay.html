@@ -12,21 +12,28 @@
 
   <div id="toolbar" class="toolbar" role="toolbar" aria-label="Snipping mode">
     <div class="mode-group" role="group" aria-label="Capture mode">
-      <button class="tool-button" type="button" data-mode="rectangle" title="Rectangle (1)" aria-label="Rectangle" aria-pressed="true">
+      <button class="tool-button" type="button" data-mode="rectangle" title="Rectangle (R or 1)" aria-label="Rectangle" aria-keyshortcuts="R" aria-pressed="true">
         <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#mode-rectangle"></use></svg>
+        <span class="tool-key" aria-hidden="true">[r]</span><span class="tool-label">region</span>
       </button>
-      <button class="tool-button" type="button" data-mode="freeform" title="Free-form (2)" aria-label="Free-form" aria-pressed="false">
+      <button class="tool-button" type="button" data-mode="freeform" title="Free-form (F or 2)" aria-label="Free-form" aria-keyshortcuts="F" aria-pressed="false">
         <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#mode-freeform"></use></svg>
+        <span class="tool-key" aria-hidden="true">[f]</span><span class="tool-label">free-form</span>
       </button>
-      <button class="tool-button" type="button" data-mode="window" title="Window (3)" aria-label="Window" aria-pressed="false">
+      <button class="tool-button" type="button" data-mode="window" title="Window (W or 3)" aria-label="Window" aria-keyshortcuts="W" aria-pressed="false">
         <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#mode-window"></use></svg>
+        <span class="tool-key" aria-hidden="true">[w]</span><span class="tool-label">window</span>
       </button>
-      <button class="tool-button" type="button" data-mode="fullscreen" title="Full screen (4)" aria-label="Full screen" aria-pressed="false">
+      <button class="tool-button" type="button" data-mode="fullscreen" title="Full screen (S or 4)" aria-label="Full screen" aria-keyshortcuts="S" aria-pressed="false">
         <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#mode-fullscreen"></use></svg>
+        <span class="tool-key" aria-hidden="true">[s]</span><span class="tool-label">screen</span>
       </button>
     </div>
 
-    <span class="toolbar-divider" aria-hidden="true"></span>
+    <button id="drawToggle" class="tool-button draw-toggle" type="button" title="Draw on the selection before keeping it (D)" aria-label="Draw before keeping" aria-keyshortcuts="D" aria-pressed="false">
+      <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#edit"></use></svg>
+      <span class="tool-key" aria-hidden="true">[d]</span><span class="tool-label">draw</span>
+    </button>
 
     <button id="closeButton" class="tool-button close-button" type="button" title="Close (Esc)" aria-label="Close">
       <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#close"></use></svg>
@@ -34,6 +41,8 @@
   </div>
 
   <script src="scripts/snap.js"></script>
+  <script src="scripts/marks.js"></script>
+  <script src="scripts/overlay-draw.js"></script>
   <script src="scripts/overlay.js"></script>
 </body>
 </html>

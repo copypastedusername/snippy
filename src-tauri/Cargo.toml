@@ -1,6 +1,6 @@
 [package]
 name = "snippy"
-version = "0.1.1"
+version = "1.0.2"
 description = "A Windows screenshot snipping tool"
 authors = ["Snippy contributors"]
 edition = "2021"
@@ -21,7 +21,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-log = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 chrono = "0.4"
 base64 = "0.22"
 
@@ -66,4 +66,46 @@ windows = { version = "0.58", features = [
 ] }
 minisign-verify = "0.2"
 sha2 = "0.10"
+rqrr = { version = "0.10.1", default-features = false }
 
+[profile.release]
+# One small exe: whole-program optimisation for size, no unwinding tables, no symbols.
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# Encoding and decoding snips stays at full speed; only these crates trade size for it.
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.adler2]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.moxcms]
+opt-level = 3

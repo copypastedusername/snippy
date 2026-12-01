@@ -29,6 +29,7 @@
   const deleteButton = document.getElementById("delete");
   const progress = document.getElementById("progress");
   const updateVisual = document.getElementById("update-visual");
+  const textVisual = document.getElementById("text-visual");
   const updateActions = document.getElementById("update-actions");
   const updateNowButton = document.getElementById("update-now");
   const updateLaterButton = document.getElementById("update-later");
@@ -171,6 +172,7 @@
     thumbnail.src = typeof result?.thumbnail === "string" ? result.thumbnail : "";
     thumbnail.hidden = false;
     errorVisual.hidden = true;
+    textVisual.hidden = true;
     updateVisual.hidden = true;
     updateActions.hidden = true;
     makePreviewInteractive(capturePath);
@@ -195,6 +197,7 @@
     thumbnail.removeAttribute("src");
     thumbnail.hidden = true;
     errorVisual.hidden = false;
+    textVisual.hidden = true;
     updateVisual.hidden = true;
     updateActions.hidden = true;
     makePreviewInteractive(null);
@@ -211,24 +214,59 @@
     startDismissTimer();
   }
 
-  function renderUpdate(notice) {
+  /** A colour, text or QR code the overlay put on the clipboard (C or T). */
+  function renderText(copied) {
     capturePath = null;
-    title.textContent = "Update available";
-    setDetail(notice?.rebuild
-      ? `A fixed build of Snippy ${notice?.version ?? ""}`
-      : `Snippy ${notice?.version ?? ""} · you have ${notice?.current ?? ""}`);
-    detail.title = "";
+    title.textContent = copied?.title || "Copied to clipboard";
+    setDetail(copied?.detail || "");
+    detail.title = copied?.detail || "";
 
     thumbnail.removeAttribute("src");
     thumbnail.hidden = true;
     errorVisual.hidden = true;
+    updateVisual.hidden = true;
+    updateActions.hidden = true;
+    textVisual.hidden = false;
+    // A picked colour fills the preview square.
+    textVisual.style.background = copied?.swatch || "";
+    textVisual.classList.toggle("is-swatch", Boolean(copied?.swatch));
+    makePreviewInteractive(null);
+
+    actions.hidden = true;
+    setActionAvailability(false);
+    card.classList.remove("is-empty", "is-error", "is-update");
+
+    actionInFlight = false;
+    autoDismiss = true;
+    dismissDuration = previewMs;
+    replayEntrance();
+    startDismissTimer();
+  }
+
+  function renderUpdate(notice) {
+    capturePath = null;
+    // "Snippy update" names the app (the logo sits before it); the line below shows the jump,
+    // the new version in the accent colour.
+    title.textContent = "Snippy update";
+    const version = notice?.version ?? "";
+    const next = Object.assign(document.createElement("b"), { className: "update-version", textContent: version });
+    detail.classList.remove("is-danger");
+    detail.replaceChildren(notice?.rebuild ? "Fixed build of " : `${notice?.current ?? ""} → `, next);
+    detail.title = notice?.rebuild
+      ? `A fixed build of Snippy ${version}`
+      : `Snippy ${version} is available; you have ${notice?.current ?? ""}`;
+
+    thumbnail.removeAttribute("src");
+    thumbnail.hidden = true;
+    errorVisual.hidden = true;
+    textVisual.hidden = true;
     updateVisual.hidden = false;
     makePreviewInteractive(null);
 
     actions.hidden = true;
     updateActions.hidden = false;
     updateNowButton.disabled = false;
-    updateNowButton.textContent = "Update now";
+    updateNowButton.textContent = "Update";
     updateLaterButton.disabled = false;
     card.classList.remove("is-empty", "is-error");
     card.classList.add("is-update");
@@ -250,7 +288,7 @@
     updateNowButton.disabled = true;
     updateNowButton.textContent = "Updating…";
     updateLaterButton.disabled = true;
-    setDetail("Downloading the update…");
+    setDetail("Downloading…");
 
     // On success Snippy restarts on the new version, so only a failure returns here.
     const result = await call("install_update");
@@ -258,7 +296,7 @@
     updateLaterButton.disabled = false;
     if (!result.ok) {
       updateNowButton.disabled = false;
-      updateNowButton.textContent = "Update now";
+      updateNowButton.textContent = "Update";
       keepOpenWithError(result.error);
     }
   }
@@ -435,6 +473,7 @@
   subscribe("capture-finished", renderSuccess);
   subscribe("capture-failed", renderError);
   subscribe("update-available", renderUpdate);
+  subscribe("text-copied", renderText);
   subscribe("config-changed", applyConfig);
   void call("get_config").then((result) => {
     if (result.ok) {

@@ -22,25 +22,30 @@ button, select, input[type="checkbox"], input[type="range"] { cursor: default; }
    The window has no system frame. Headers carry data-tauri-drag-region (drag to move); the caption
    buttons sit in the top-right corner above whichever view is shown. There is no maximise. */
 .app { position: relative; }
-.title-bar { height: 48px; min-height: 48px; padding: 0 104px 0 14px; }
-.window-controls { position: absolute; top: 0; right: 0; z-index: 10; display: flex; height: 48px; }
+.title-bar { height: 48px; min-height: 48px; padding: 0 88px 0 14px; }
+.window-controls {
+  position: absolute; top: 0; right: 0; z-index: 10;
+  display: flex; align-items: center; gap: 8px; height: 48px; padding-right: 8px;
+}
+/* The same 32 px rounded square as the folder and settings buttons, not a full-height caption. */
 .caption-button {
   display: inline-flex;
-  width: 46px;
-  height: 100%;
+  width: 32px;
+  height: 32px;
   padding: 0;
   align-items: center;
   justify-content: center;
   color: var(--text-primary);
   background: transparent;
   border: 0;
+  border-radius: var(--radius-sm);
   transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .caption-button:hover { background: var(--fill-subtle-hover); }
 .caption-button:active { background: var(--fill-subtle-pressed); color: var(--text-secondary); }
 .caption-button.close:hover { color: #ffffff; background: #c42b1c; }
 .caption-button.close:active { color: rgba(255, 255, 255, 0.7); background: #c83c31; }
-.caption-button:focus-visible { outline-offset: -2px; border-radius: 0; }
+.caption-button:focus-visible { outline-offset: -2px; }
 
 .brand-icon { width: 24px; height: 24px; }
 .wordmark, .view-title {
@@ -84,9 +89,12 @@ button, select, input[type="checkbox"], input[type="range"] { cursor: default; }
 .mode-tile[aria-checked="true"] { color: var(--accent); background: var(--accent-subtle); border: 1.5px solid var(--accent); }
 .mode-tile span { overflow: hidden; max-width: 100%; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
 
-.action-row { display: flex; min-height: var(--control-height); align-items: center; gap: 12px; }
-.inline-field { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); }
-.delay-field { width: 104px; }
+/* Same four columns as the mode tiles above: delay, the hotkey, an empty column, New snip. */
+.action-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; align-items: center; }
+.inline-field { position: relative; display: flex; min-width: 0; align-items: center; color: var(--text-secondary); }
+.inline-field > .icon { position: absolute; left: 10px; pointer-events: none; }
+.delay-field { width: 100%; min-width: 0; padding-left: 32px; }
+.action-row .kbd { justify-content: center; padding: 0 8px; }
 .muted, .description { color: var(--text-secondary); }
 /* A key shown as a key: same height, radius and border as the buttons and fields beside it,
    with the deeper bottom edge of a keycap. `.inline` is the compact form used inside text. */
@@ -110,7 +118,7 @@ button, select, input[type="checkbox"], input[type="range"] { cursor: default; }
 }
 .kbd.is-empty { color: var(--text-secondary); font-weight: 400; border-style: dashed; border-bottom-width: 1px; }
 .kbd.inline { height: 24px; padding: 0 8px; font-size: var(--text-caption); }
-.new-snip { min-width: 108px; }
+.new-snip { grid-column: 4; min-width: 0; }
 
 .recent-section { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .section-title, .group-title { margin: 0; font-size: var(--text-caption); font-weight: 600; }
@@ -207,6 +215,7 @@ button, select, input[type="checkbox"], input[type="range"] { cursor: default; }
 .context-menu-item.danger { color: var(--danger); }
 .context-menu-icon { flex: none; width: 16px; height: 16px; }
 .context-menu-separator { height: 1px; margin: 4px; background: var(--stroke-divider); }
+.context-menu-heading { padding: 4px 12px 2px; color: var(--text-secondary); font-size: var(--text-caption); }
 
 @keyframes context-menu-enter {
   from {

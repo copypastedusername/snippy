@@ -8,8 +8,14 @@
 // side differ in brightness or colour along an unbroken run of the side, so soft, anti-aliased and
 // coloured edges count while noise, gradients and texture do not. The search radius follows the
 // monitor's scale, and a snapped side holds its edge until the pointer clearly leaves it or a much
-// better edge appears, so it does not flicker. With Shift too, only the two moving sides snap, and
+// better edge appears, so it does not flicker. The two sides at the corner where the drag began
+// never move under the pointer, so they look further: inward up to a third of the selection (at
+// most 48 px at 100 %), which finds the border of the object a drag started just outside of. With
+// Shift too, only the two moving sides snap, and
 // only to edges that keep the proportion exact.
+//
+// Alt without dragging: the control, window content or window under the pointer is offered, and a
+// click (no drag) snips exactly that rectangle.
 
 (function exportSnap(global) {
   'use strict';
@@ -54,6 +60,10 @@
   /** How much distance costs a candidate, relative to the search radius. */
   const DISTANCE_COST = 0.25;
   const FRAME_EDGE_SCORE = 0.88;
+  /** How far inward the start corner's sides look for a border (pixels at 100 %)... */
+  const ANCHOR_REACH = 48;
+  /** ...and at most this share of the selection's size, so a small drag never collapses. */
+  const ANCHOR_SHARE = 1 / 3;
 
   const SOURCE_RANK = { window: 0, frame: 1, pixel: 2 };
 
@@ -234,11 +244,12 @@
    * Edges a side at `position` could snap to: pixel lines, visible window faces and the frame's
    * own border, each with a score (0..1). `from..to` is the span along the side.
    */
-  function edgeCandidates(frame, vertical, position, from, to, scale, merge = true) {
+  function edgeCandidates(frame, vertical, position, from, to, scale, merge = true, reach = null) {
     const { acquire, release } = radii(scale);
     const limit = vertical ? frame.width : frame.height;
-    const lo = Math.max(0, position - release);
-    const hi = Math.min(limit, position + release);
+    const lo = Math.max(0, position - (reach?.below ?? release));
+    const hi = Math.min(limit, position + (reach?.above ?? release));
+    const costScale = reach ? Math.max(acquire, reach.below, reach.above) : acquire;
     const inset = Math.min(Math.floor((to - from) / 4), Math.round(6 * scale));
     const spanFrom = from + inset;
     const spanTo = to - inset;
@@ -297,7 +308,7 @@
     return merged.map((candidate) => ({
       ...candidate,
       distance: Math.abs(candidate.at - position),
-      rank: candidate.score - DISTANCE_COST * Math.abs(candidate.at - position) / acquire,
+      rank: candidate.score - DISTANCE_COST * Math.abs(candidate.at - position) / costScale,
     }));
   }
 
@@ -311,10 +322,14 @@
    * Picks the edge for one side: a new edge within the acquire radius, or the held one while it is
    * still an edge within the release radius and nothing beats it by the switch margin.
    */
-  function pickEdge(candidates, held, scale) {
+  function pickEdge(candidates, held, scale, allowed = null) {
     const { acquire, release } = radii(scale);
-    const fresh = candidates.filter((c) => c.distance <= acquire).sort((a, b) => better(b, a))[0] ?? null;
-    const kept = held ? candidates.find((c) => c.at === held.at && c.distance <= release) : null;
+    const fresh = candidates
+      .filter((c) => (allowed ? allowed(c) : c.distance <= acquire))
+      .sort((a, b) => better(b, a))[0] ?? null;
+    const kept = held
+      ? candidates.find((c) => c.at === held.at && (allowed ? allowed(c) : c.distance <= release))
+      : null;
     if (kept && (!fresh || fresh.at === kept.at || fresh.rank < kept.rank + SWITCH_MARGIN)) {
       return kept;
     }
@@ -404,9 +419,21 @@
         bottom: [false, rect.y + rect.height, rect.x, rect.x + rect.width],
       };
       const chosen = {};
+      const anchorSides = new Set([dirX > 0 ? 'left' : 'right', dirY > 0 ? 'top' : 'bottom']);
+      const { acquire } = radii(scale);
       for (const [name, [vertical, position, from, to]] of Object.entries(sides)) {
-        const candidates = edgeCandidates(frame, vertical, position, from, to, scale);
-        const edge = pickEdge(candidates, memory?.sides?.[name], scale);
+        let reach = null;
+        let allowed = null;
+        if (anchorSides.has(name)) {
+          // The start corner's side: inward (toward the pointer) far, outward as usual.
+          const inward = vertical ? dirX : dirY;
+          const size = vertical ? rect.width : rect.height;
+          const far = Math.max(acquire, Math.min(Math.round(ANCHOR_REACH * scale), Math.floor(size * ANCHOR_SHARE)));
+          reach = inward > 0 ? { below: acquire, above: far } : { below: far, above: acquire };
+          allowed = (c) => ((c.at - position) * inward >= 0 ? c.distance <= far : c.distance <= acquire);
+        }
+        const candidates = edgeCandidates(frame, vertical, position, from, to, scale, true, reach);
+        const edge = pickEdge(candidates, memory?.sides?.[name], scale, allowed);
         chosen[name] = edge ? edge.at : position;
         if (edge) next.sides[name] = { at: edge.at, source: edge.source };
       }
@@ -485,6 +512,18 @@
     return { rect: snappedRect, ratio: { ...ratio }, snappedSides, next };
   }
 
+  /**
+   * The region Alt + hover offers at `point` (frame pixels), as ShareX does: the first of
+   * `regions` (controls smallest first, then the client area, then the window, topmost window
+   * first) that contains the point.
+   */
+  function regionAt(regions, point) {
+    if (!Array.isArray(regions) || !point) return null;
+    return regions.find((r) => r.width > 0 && r.height > 0
+      && point.x >= r.x && point.x < r.x + r.width
+      && point.y >= r.y && point.y < r.y + r.height) ?? null;
+  }
+
   /** The earlier single-call form: snaps every side of `rect` (frame pixels) to nearby edges. */
   function snapRectangle(rect, frameLike) {
     if (!rect || !frameLike || rect.width < 2 || rect.height < 2) return rect;
@@ -496,8 +535,9 @@
     }).rect;
   }
 
-  const api = { prepareSnapFrame, resolveRectangleDrag, snapRectangle, RATIOS };
+  const api = { prepareSnapFrame, resolveRectangleDrag, snapRectangle, regionAt, RATIOS };
   global.prepareSnapFrame = prepareSnapFrame;
+  global.regionAt = regionAt;
   global.resolveRectangleDrag = resolveRectangleDrag;
   global.snapRectangle = snapRectangle;
   if (typeof module !== 'undefined') {

@@ -75,6 +75,19 @@ function openContextMenu(anchorEvent, items, onError) {
 
   let previousWasDanger = false;
   for (const [index, item] of items.entries()) {
+    // A heading (`{ heading: 'Quick actions' }`) starts a labelled group after a separator.
+    if (item.heading) {
+      const separator = document.createElement('div');
+      separator.className = 'context-menu-separator';
+      separator.setAttribute('role', 'separator');
+      const heading = document.createElement('div');
+      heading.className = 'context-menu-heading';
+      heading.textContent = item.heading;
+      heading.setAttribute('role', 'presentation');
+      menuElement.append(separator, heading);
+      previousWasDanger = false;
+      continue;
+    }
     if (item.danger && index > 0 && !previousWasDanger) {
       const separator = document.createElement('div');
       separator.className = 'context-menu-separator';

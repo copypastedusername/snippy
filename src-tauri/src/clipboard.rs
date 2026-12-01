@@ -41,6 +41,24 @@ pub fn copy_image_to_clipboard(image: &RgbaImage) -> Result<(), String> {
     Ok(())
 }
 
+/// Puts `text` on the clipboard as Unicode text.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    /// `CF_UNICODETEXT`: NUL-terminated UTF-16.
+    const CF_UNICODETEXT: u32 = 13;
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let data = Global::with_bytes(&bytes)?;
+    let _open = Opened::open()?;
+    // SAFETY: the clipboard is open by this thread.
+    unsafe { EmptyClipboard() }
+        .map_err(|error| format!("Could not empty the clipboard: {error}"))?;
+    data.hand_to_clipboard(CF_UNICODETEXT)
+        .map_err(|error| format!("Could not copy the text: {error}"))
+}
+
 /// A bottom-up 32-bit `BITMAPV5HEADER` DIB with an alpha mask, as Windows' own apps write it.
 fn dib_v5(image: &RgbaImage) -> Result<Vec<u8>, String> {
     let (width, height) = image.dimensions();

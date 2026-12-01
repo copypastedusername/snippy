@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-finish-drawn"
+description = "Enables the finish_drawn command without any pre-configured scope."
+commands.allow = ["finish_drawn"]
+
+[[permission]]
+identifier = "deny-finish-drawn"
+description = "Denies the finish_drawn command without any pre-configured scope."
+commands.deny = ["finish_drawn"]

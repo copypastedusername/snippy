@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<defs><linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3A4155"/><stop offset="1" stop-color="#15171E"/></linearGradient>
+<linearGradient id="c" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8FDBFF"/><stop offset="1" stop-color="#2FA8F0"/></linearGradient>
+<linearGradient id="w" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#DCE8F5"/></linearGradient>
+<filter id="g" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="0.70"/></filter></defs>
+<rect x="0" y="0" rx="7.00" fill="url(#t)"/>
+<rect x="0.5" y="0.5" width="31" height="31" rx="6.50" fill="none" stroke="#FFFFFF" stroke-opacity=".10"/>
+<path d="M 21.02 9.67 A 5.68 4.31 0 1 0 16.00 16.00 A 5.68 4.31 0 1 1 10.98 22.33" fill="none" stroke="url(#c)" stroke-width="3.90" stroke-linecap="round"/>
+<line x1="22.57" y1="15.96" x2="22.81" y2="13.25" stroke="#FFFFFF" stroke-width="1.60" stroke-linecap="round"/><line x1="24.35" y1="16.85" x2="26.37" y2="15.03" stroke="#FFFFFF" stroke-width="1.60" stroke-linecap="round"/><line x1="25.05" y1="18.67" x2="27.77" y2="18.67" stroke="#FFFFFF" stroke-width="1.60" stroke-linecap="round"/><g transform="translate(22.33 18.67) scale(0.0542)"><polygon points="0,0 0,200 48,156 84,236 122,220 86,142 150,142" fill="url(#w)" stroke="#14161D" stroke-width="18.4" stroke-linejoin="round" paint-order="stroke"/></g>
+</svg>

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-finish-colour"
+description = "Enables the finish_colour command without any pre-configured scope."
+commands.allow = ["finish_colour"]
+
+[[permission]]
+identifier = "deny-finish-colour"
+description = "Denies the finish_colour command without any pre-configured scope."
+commands.deny = ["finish_colour"]

@@ -1,5 +1,5 @@
 //! The snip workflow: grab the screen, let the user select in the overlay, then save, copy and
-//! announce the result. See `docs/contract.md` for the event sequence the frontends rely on.
+//! announce the result.
 
 use crate::config::{CaptureMode, Config};
 use crate::screen::MonitorInfo;
@@ -146,6 +146,7 @@ fn run_capture(
     let origin = frame.origin;
     let size = frame.rgba.dimensions();
     let windows = winlist::top_level_windows(origin, size);
+    let regions = winlist::window_regions(&windows, origin);
     let id = generation;
     let state = app.state::<AppState>();
     let mut session = crate::lock(&state.session, "capture session")?;
@@ -157,6 +158,7 @@ fn run_capture(
         frame,
         mode,
         windows,
+        regions,
         monitors,
     });
     drop(session);
@@ -373,6 +375,75 @@ where
 
     if let Err(error) = &outcome {
         fail(&app, error.clone());
+    }
+    outcome
+}
+
+/// Text a snip put on the clipboard instead of a picture (the C and T keys), as the flyout shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct CopiedText {
+    pub title: String,
+    pub detail: String,
+    /// `#RRGGBB` for a picked colour.
+    pub swatch: Option<String>,
+    #[serde(skip)]
+    pub text: String,
+}
+
+/// Ends the open session by copying the text `produce` makes from it (a colour, recognised text, a
+/// QR code). Nothing is saved; the flyout says what was copied.
+pub async fn finish_text<F>(
+    app: tauri::AppHandle,
+    session_id: u64,
+    produce: F,
+) -> Result<CopiedText, String>
+where
+    F: FnOnce(&CaptureSession) -> Result<CopiedText, String> + Send + 'static,
+{
+    if current_session_id(&app) != Some(session_id) {
+        return Err("This snip is no longer current".to_owned());
+    }
+    if let Err(error) = overlay::hide_overlay(&app) {
+        fail(&app, error.clone());
+        return Err(error);
+    }
+    let worker_app = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let session = {
+            let state = worker_app.state::<AppState>();
+            let mut current = crate::lock(&state.session, "capture session")?;
+            if current.as_ref().map(|session| session.id) != Some(session_id) {
+                return Err("This snip is no longer current".to_owned());
+            }
+            current
+                .take()
+                .ok_or_else(|| "No captured frame is available".to_owned())?
+        };
+        let copied = produce(&session)?;
+        drop(session);
+        crate::clipboard::copy_text_to_clipboard(&copied.text)?;
+        Ok(copied)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("Capture worker failed: {error}")));
+
+    match &outcome {
+        Ok(copied) => {
+            reset(&app);
+            if let Err(error) = app.emit("text-copied", copied) {
+                log::warn!("Could not report the copied text: {error}");
+            }
+            let show = app
+                .state::<AppState>()
+                .config()
+                .is_ok_and(|config| config.behavior.show_flyout);
+            if show {
+                if let Err(error) = overlay::show_flyout(&app) {
+                    log::warn!("Could not show the flyout: {error}");
+                }
+            }
+        }
+        Err(error) => fail(&app, error.clone()),
     }
     outcome
 }

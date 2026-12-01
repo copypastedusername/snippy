@@ -1,7 +1,8 @@
 //! System tray icon and menu.
 
-use crate::config::{CaptureMode, Hotkeys};
+use crate::config::{CaptureMode, Config, Hotkeys};
 use crate::{autostart, capture, commands, overlay, AppState};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, Wry};
@@ -17,6 +18,11 @@ const MODES: [(CaptureMode, &str); 4] = [
 pub struct TrayHandles {
     modes: Vec<(CaptureMode, MenuItem<Wry>)>,
     autostart: CheckMenuItem<Wry>,
+    menu: Menu<Wry>,
+    /// "Update to Snippy X", at the top of the menu while an update is waiting.
+    update: MenuItem<Wry>,
+    update_separator: PredefinedMenuItem<Wry>,
+    update_shown: AtomicBool,
 }
 
 pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -25,7 +31,7 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let modes = MODES
         .iter()
         .map(|&(mode, label)| {
-            let text = shortcut_label(label, binding(&config.hotkeys, mode));
+            let text = shortcut_label(label, shown_binding(&config, mode));
             MenuItem::with_id(app, mode.as_str(), text, true, None::<&str>).map(|item| (mode, item))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -48,6 +54,8 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         None::<&str>,
     )?;
     let quit = MenuItem::with_id(app, "quit", "Quit Snippy", true, None::<&str>)?;
+    let update = MenuItem::with_id(app, "install_update", "Update Snippy", true, None::<&str>)?;
+    let update_separator = PredefinedMenuItem::separator(app)?;
 
     let menu = Menu::new(app)?;
     menu.append(&new_snip)?;
@@ -93,6 +101,10 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     *crate::lock(&app.state::<AppState>().tray, "tray")? = Some(TrayHandles {
         modes,
         autostart: autostart_item,
+        menu,
+        update,
+        update_separator,
+        update_shown: AtomicBool::new(false),
     });
     Ok(())
 }
@@ -115,10 +127,37 @@ pub fn refresh_hotkeys(app: &tauri::AppHandle) {
     };
     with_handles(app, |handles| {
         for ((mode, item), (_, label)) in handles.modes.iter().zip(MODES) {
-            let text = shortcut_label(label, binding(&config.hotkeys, *mode));
+            let text = shortcut_label(label, shown_binding(&config, *mode));
             if let Err(error) = item.set_text(text) {
                 log::warn!("Could not update the tray menu: {error}");
             }
+        }
+    });
+}
+
+/// Shows "Update to Snippy X" at the top of the menu while `version` is offered, so an update
+/// whose pop-up was missed stays one click away; removes it otherwise.
+pub fn refresh_update(app: &tauri::AppHandle, version: Option<String>) {
+    with_handles(app, |handles| {
+        let result = match version {
+            Some(version) => handles
+                .update
+                .set_text(format!("Update to Snippy {version}"))
+                .and_then(|()| {
+                    if handles.update_shown.swap(true, Ordering::AcqRel) {
+                        return Ok(());
+                    }
+                    handles.menu.insert(&handles.update, 0)?;
+                    handles.menu.insert(&handles.update_separator, 1)
+                }),
+            None if handles.update_shown.swap(false, Ordering::AcqRel) => handles
+                .menu
+                .remove(&handles.update)
+                .and_then(|()| handles.menu.remove(&handles.update_separator)),
+            None => Ok(()),
+        };
+        if let Err(error) = result {
+            log::warn!("Could not update the tray menu: {error}");
         }
     });
 }
@@ -136,6 +175,19 @@ pub fn refresh_autostart(app: &tauri::AppHandle) {
 fn on_menu(app: &tauri::AppHandle, id: &str) {
     match id {
         "quit" => app.exit(0),
+        "install_update" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                // On success Snippy restarts on the new version.
+                if let Err(error) = crate::updater::install(&app) {
+                    log::warn!("The update from the tray was not installed: {error}");
+                    crate::elevation::show_error(
+                        "Snippy",
+                        &format!("The update was not installed: {error}"),
+                    );
+                }
+            });
+        }
         "open_settings" => show_main(app),
         "new_snip" => {
             let mode = app
@@ -184,6 +236,16 @@ fn show_main(app: &tauri::AppHandle) {
 fn start(app: &tauri::AppHandle, mode: CaptureMode) {
     if let Err(error) = capture::request_start(app, mode, None) {
         log::warn!("Could not start capture: {error}");
+    }
+}
+
+/// The hotkey shown next to a mode: none while Snippy's own hotkeys are off ("Use only these
+/// keys"), since pressing it would do nothing.
+fn shown_binding(config: &Config, mode: CaptureMode) -> &str {
+    if config.behavior.windows_shortcuts_only {
+        ""
+    } else {
+        binding(&config.hotkeys, mode)
     }
 }
 

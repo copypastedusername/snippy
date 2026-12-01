@@ -2,8 +2,9 @@
 //!
 //! The position is machine-specific (it depends on the monitor layout), so it lives in the local
 //! data folder, not in the roaming config. A saved position is used only while a monitor is still
-//! there; the window is pulled fully into that monitor's work area, and with no monitor at that
-//! spot (unplugged, layout changed) the window stays centred.
+//! there; the window is pulled fully into that monitor's work area. With no monitor at that spot
+//! (unplugged, layout changed) the saved position is forgotten and the window is centred, both at
+//! start and when the window is shown again from the tray.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -47,11 +48,55 @@ pub fn restore(window: &tauri::WebviewWindow) {
     };
     let Some(work_area) = work_area_at(saved, size) else {
         log::info!("The screen Snippy was last on is gone; centring the window");
+        forget();
         return;
     };
     let target = fit_into(saved, size, work_area);
     if let Err(error) = window.set_position(PhysicalPosition::new(target.x, target.y)) {
         log::warn!("Could not restore the window position: {error}");
+    }
+}
+
+/// Before the window is shown: if the screen it sits on has gone away (while it was hidden in the
+/// tray), centre it and forget the saved position; if it hangs off its screen, pull it back in.
+pub fn keep_on_screen(window: &tauri::WebviewWindow) {
+    let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    if position.x <= MINIMIZED_COORDINATE || position.y <= MINIMIZED_COORDINATE {
+        return;
+    }
+    let at = Placement {
+        x: position.x,
+        y: position.y,
+    };
+    let moved = match work_area_at(at, size) {
+        Some(area) => {
+            let fitted = fit_into(at, size, area);
+            if fitted == at {
+                return;
+            }
+            window.set_position(PhysicalPosition::new(fitted.x, fitted.y))
+        }
+        None => {
+            log::info!("The main window's screen is gone; centring it");
+            forget();
+            window.center()
+        }
+    };
+    if let Err(error) = moved {
+        log::warn!("Could not move the main window onto a screen: {error}");
+    }
+}
+
+fn forget() {
+    *LATEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    match std::fs::remove_file(path()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::warn!("Could not forget the window position: {error}"),
     }
 }
 

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-scan-capture"
+description = "Enables the scan_capture command without any pre-configured scope."
+commands.allow = ["scan_capture"]
+
+[[permission]]
+identifier = "deny-scan-capture"
+description = "Denies the scan_capture command without any pre-configured scope."
+commands.deny = ["scan_capture"]

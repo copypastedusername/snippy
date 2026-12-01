@@ -12,6 +12,7 @@
     "allow-editor-pixels",
     "allow-editor-unsaved",
     "allow-editor-ocr",
+    "allow-editor-qr",
     "allow-ocr-languages",
     "allow-editor-export"
   ]

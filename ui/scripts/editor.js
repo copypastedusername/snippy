@@ -20,7 +20,6 @@ const TOOLS = ['select', 'pen', 'highlighter', 'arrow', 'line', 'rect', 'ellipse
 const TOOL_KEYS = { v: 'select', p: 'pen', h: 'highlighter', a: 'arrow', l: 'line', r: 'rect', e: 'ellipse', t: 'text', m: 'emoji', b: 'blur', c: 'crop' };
 const STROKE_TOOLS = new Set(['pen', 'highlighter', 'arrow', 'line', 'rect', 'ellipse']);
 const OUTLINE_TOOLS = new Set(['arrow', 'line', 'rect', 'ellipse', 'text', 'pen']);
-const PIXEL_BLOCK = 10;
 const HISTORY_LIMIT = 100;
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 8;
@@ -182,149 +181,6 @@ function moveMark(mark, dx, dy) {
 }
 
 // ---------- drawing ----------
-
-const textFont = (size) => `600 ${size}px "Segoe UI", "Segoe UI Emoji", sans-serif`;
-
-/** A contrasting halo colour for the outline option: dark around light colours and vice versa. */
-function haloFor(color) {
-  const hex = color.replace('#', '');
-  const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
-  return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? 'rgba(0,0,0,0.85)' : 'rgba(255,255,255,0.95)';
-}
-
-function strokePath(target, mark, build) {
-  target.lineCap = 'round';
-  target.lineJoin = 'round';
-  if (mark.outline) {
-    target.strokeStyle = haloFor(mark.color);
-    target.lineWidth = mark.width + Math.max(3, mark.width * 0.8);
-    build(); target.stroke();
-  }
-  target.strokeStyle = mark.color;
-  target.lineWidth = mark.width;
-  build(); target.stroke();
-}
-
-function arrowHead(mark) {
-  const angle = Math.atan2(mark.y2 - mark.y1, mark.x2 - mark.x1);
-  const size = Math.max(10, mark.width * 3.2);
-  return [
-    [mark.x2 - size * Math.cos(angle - Math.PI / 7), mark.y2 - size * Math.sin(angle - Math.PI / 7)],
-    [mark.x2, mark.y2],
-    [mark.x2 - size * Math.cos(angle + Math.PI / 7), mark.y2 - size * Math.sin(angle + Math.PI / 7)],
-  ];
-}
-
-function drawMark(target, mark) {
-  target.save();
-  switch (mark.type) {
-    case 'pen':
-    case 'highlighter': {
-      if (mark.type === 'highlighter') { target.globalCompositeOperation = 'multiply'; target.globalAlpha = 0.45; }
-      strokePath(target, mark.type === 'highlighter' ? { ...mark, outline: false } : mark, () => {
-        target.beginPath();
-        mark.points.forEach(([x, y], i) => (i ? target.lineTo(x, y) : target.moveTo(x, y)));
-        if (mark.points.length === 1) target.lineTo(mark.points[0][0] + 0.01, mark.points[0][1]);
-      });
-      break;
-    }
-    case 'line':
-      strokePath(target, mark, () => { target.beginPath(); target.moveTo(mark.x1, mark.y1); target.lineTo(mark.x2, mark.y2); });
-      break;
-    case 'arrow': {
-      const head = arrowHead(mark);
-      strokePath(target, mark, () => {
-        target.beginPath(); target.moveTo(mark.x1, mark.y1); target.lineTo(mark.x2, mark.y2);
-        target.moveTo(...head[0]); target.lineTo(...head[1]); target.lineTo(...head[2]);
-      });
-      break;
-    }
-    case 'rect':
-    case 'ellipse': {
-      const build = () => {
-        target.beginPath();
-        if (mark.type === 'rect') target.rect(mark.x, mark.y, mark.w, mark.h);
-        else target.ellipse(mark.x + mark.w / 2, mark.y + mark.h / 2, mark.w / 2, mark.h / 2, 0, 0, Math.PI * 2);
-      };
-      if (mark.fill) { build(); target.fillStyle = mark.color; target.globalAlpha = 0.35; target.fill(); target.globalAlpha = 1; }
-      strokePath(target, mark, build);
-      break;
-    }
-    case 'text': {
-      target.font = textFont(mark.size);
-      target.textBaseline = 'top';
-      mark.text.split('\n').forEach((line, i) => {
-        const y = mark.y + i * mark.size * 1.2;
-        if (mark.outline) {
-          target.lineJoin = 'round';
-          target.strokeStyle = haloFor(mark.color);
-          target.lineWidth = Math.max(3, mark.size / 7);
-          target.strokeText(line, mark.x, y);
-        }
-        target.fillStyle = mark.color;
-        target.fillText(line, mark.x, y);
-      });
-      break;
-    }
-    case 'emoji':
-      // Segoe UI Emoji is a colour font; Chromium draws it in full colour, as Windows shows it.
-      target.font = `${mark.size}px "Segoe UI Emoji", sans-serif`;
-      target.textAlign = 'center';
-      target.textBaseline = 'middle';
-      target.fillText(mark.char, mark.x, mark.y);
-      break;
-    case 'blur':
-      pixelate(target, mark);
-      break;
-    default:
-      break;
-  }
-  target.restore();
-}
-
-/**
- * Hides an area by replacing it with coarse blocks, each the average of the original pixels under
- * it. Each block first clears what is there, so marks drawn earlier under it are hidden too, and
- * the alpha is kept: the transparent corners of a free-form snip must not turn into black blocks.
- */
-const pixelBlocks = new WeakMap(); // mark -> its blocks, worked out once per mark
-function pixelate(target, mark) {
-  let blocks = pixelBlocks.get(mark);
-  if (!blocks || blocks.key !== `${mark.x},${mark.y},${mark.w},${mark.h}`) {
-    blocks = pixelBlocksOf(mark);
-    pixelBlocks.set(mark, blocks);
-  }
-  for (const { x, y, w, h, fill } of blocks.list) {
-    target.clearRect(x, y, w, h);
-    if (fill) { target.fillStyle = fill; target.fillRect(x, y, w, h); }
-  }
-}
-
-/** Every pixel of each block averaged (colour weighted by alpha, so clear pixels add no colour). */
-function pixelBlocksOf(mark) {
-  const x0 = Math.max(0, Math.floor(mark.x)); const y0 = Math.max(0, Math.floor(mark.y));
-  const x1 = Math.min(doc.width, Math.ceil(mark.x + mark.w)); const y1 = Math.min(doc.height, Math.ceil(mark.y + mark.h));
-  const block = Math.max(PIXEL_BLOCK, Math.round(Math.min(mark.w, mark.h) / 12));
-  const d = doc.image.data;
-  const list = [];
-  for (let y = y0; y < y1; y += block) {
-    for (let x = x0; x < x1; x += block) {
-      const w = Math.min(block, x1 - x); const h = Math.min(block, y1 - y);
-      let r = 0; let g = 0; let b = 0; let a = 0;
-      for (let sy = y; sy < y + h; sy += 1) {
-        for (let sx = x, i = (sy * doc.width + x) * 4; sx < x + w; sx += 1, i += 4) {
-          const alpha = d[i + 3];
-          r += d[i] * alpha; g += d[i + 1] * alpha; b += d[i + 2] * alpha; a += alpha;
-        }
-      }
-      const fill = a > 0
-        ? `rgba(${Math.round(r / a)},${Math.round(g / a)},${Math.round(b / a)},${a / (w * h) / 255})`
-        : null;
-      list.push({ x, y, w, h, fill });
-    }
-  }
-  return { key: `${mark.x},${mark.y},${mark.w},${mark.h}`, list };
-}
 
 /** Paints the document (and editing chrome) at the current zoom. */
 function render() {
@@ -780,19 +636,27 @@ async function setOcr(active) {
   try {
     // Read what the editor shows, marks and crop included, like the picture that would be saved.
     const a = area();
-    const result = await invoke('editor_ocr', await flatten(), { headers: { 'snippy-language': language } });
+    const png = await flatten();
+    // Text and QR codes are read side by side; a picture may hold either or both.
+    const [result, codes] = await Promise.all([
+      invoke('editor_ocr', png, { headers: { 'snippy-language': language } }),
+      invoke('editor_qr', png).catch(() => []),
+    ]);
     // Turned off, asked again (another language) or another picture loaded meanwhile: drop it.
     if (!ocr.active || request !== ocrRequest) return;
     ocr.result = result;
+    ocr.qr = codes;
     ocr.origin = { x: a.x, y: a.y };
     ocr.language = language;
     const words = ocr.result.lines.reduce((sum, line) => sum + line.words.length, 0);
     const lines = ocr.result.lines.length;
-    el.ocrStatus.textContent = words
-      ? `${lines} ${lines === 1 ? 'line' : 'lines'} · select words with the mouse, then Ctrl+C`
-      : 'No text found';
+    const parts = [];
+    if (codes.length) parts.push(codes.length === 1 ? `QR code: ${codes[0]}` : `${codes.length} QR codes`);
+    if (words) parts.push(`${lines} ${lines === 1 ? 'line' : 'lines'} · select words with the mouse, then Ctrl+C`);
+    el.ocrStatus.textContent = parts.length ? parts.join(' · ') : 'No text or QR code found';
+    el.ocrStatus.title = codes.join('\n');
     layoutTextLayer();
-    $('copyTextButton').disabled = !words;
+    $('copyTextButton').disabled = !words && !codes.length;
   } catch (error) {
     if (request !== ocrRequest) return;
     el.ocrStatus.textContent = '';
@@ -828,7 +692,8 @@ function layoutTextLayer() {
 
 async function copyAllText() {
   if (!ocr.result) return;
-  const text = ocr.result.lines.map((line) => line.text).join('\n');
+  // QR codes first (their contents), then the recognised text.
+  const text = [...(ocr.qr ?? []), ...ocr.result.lines.map((line) => line.text)].join('\n');
   try { await navigator.clipboard.writeText(text); setStatus('Text copied'); } catch (error) { setStatus(errorText(error), true); }
 }
 

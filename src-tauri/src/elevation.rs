@@ -2,7 +2,10 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
+    TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
 };
@@ -24,13 +27,19 @@ impl Drop for OwnedHandle {
     }
 }
 
-pub fn is_elevated() -> Result<bool, String> {
+fn process_token() -> Result<OwnedHandle, String> {
     let mut token = HANDLE::default();
+    // SAFETY: the pseudo handle of this process and an out-parameter local.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
         .map_err(|error| format!("Failed to open the process token: {error}"))?;
-    let token = OwnedHandle(token);
+    Ok(OwnedHandle(token))
+}
+
+pub fn is_elevated() -> Result<bool, String> {
+    let token = process_token()?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned = 0_u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION of the size given.
     unsafe {
         GetTokenInformation(
             token.0,
@@ -44,10 +53,46 @@ pub fn is_elevated() -> Result<bool, String> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
+/// Whether this Windows account can run Snippy with administrator rights as itself. An
+/// administrator has a full token behind its filtered one (or is elevated already); a standard
+/// account has neither, and Windows can only elevate it as another account, whose profile,
+/// settings and folders are not this user's.
+pub fn is_administrator_account() -> Result<bool, String> {
+    let token = process_token()?;
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    let mut returned = 0_u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION_TYPE of the size given.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevationType,
+            Some((&mut kind as *mut TOKEN_ELEVATION_TYPE).cast()),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut returned,
+        )
+    }
+    .map_err(|error| format!("Failed to query the token elevation type: {error}"))?;
+    // Default means no linked token: a standard account, or an administrator without UAC
+    // (then already elevated).
+    Ok(kind != TokenElevationTypeDefault || is_elevated()?)
+}
+
+/// "Run as administrator" applies to this account (an unknown answer counts as yes, as before).
+pub fn can_run_as_administrator() -> bool {
+    is_administrator_account().unwrap_or_else(|error| {
+        log::warn!("Could not tell whether this account is an administrator: {error}");
+        true
+    })
+}
+
 /// Hands this start over to an elevated copy when "Run as administrator" is on and this process
 /// is not elevated. Returns true when this process should exit.
 pub fn hand_over_if_configured(config: &crate::config::Config) -> bool {
     if !config.behavior.run_as_admin {
+        return false;
+    }
+    if !can_run_as_administrator() {
+        crate::trace::step("standard account: \"Run as administrator\" does not apply, no prompt");
         return false;
     }
     match is_elevated() {

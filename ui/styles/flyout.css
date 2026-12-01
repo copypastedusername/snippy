@@ -67,6 +67,7 @@ body {
 
 .thumbnail[hidden],
 .error-visual[hidden],
+.text-visual[hidden],
 .update-visual[hidden] {
   display: none;
 }
@@ -78,6 +79,25 @@ body {
   place-items: center;
   color: var(--danger);
   background: var(--danger-subtle);
+}
+
+.text-visual {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.text-visual .icon {
+  width: 28px;
+  height: 28px;
+}
+
+/* A picked colour shows as the swatch itself, without the copy icon. */
+.text-visual.is-swatch .icon {
+  display: none;
 }
 
 .update-visual {
@@ -241,9 +261,73 @@ body {
   }
 }
 
-.flyout-card.is-update .preview {
-  background: var(--accent-subtle);
-  border-color: transparent;
+/* The update offer: one row with a cyan edge. Left: the logo and "Snippy update" over the version
+   jump; right: Later and Update. The close button is left out, Later does that. */
+.flyout-card.is-update {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto;
+  align-items: center;
+  padding: 12px 12px 12px 16px;
+}
+
+.flyout-card.is-update::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  background: var(--accent);
+  content: "";
+}
+
+.flyout-card.is-update .preview,
+.flyout-card.is-update .close {
+  display: none;
+}
+
+.flyout-card.is-update .summary {
+  grid-column: 1;
+  grid-row: 1;
+  padding-right: 0;
+}
+
+.flyout-card.is-update .title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.flyout-card.is-update .title::before {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  background: url("../snippy-logo.svg") center / contain no-repeat;
+  content: "";
+}
+
+.flyout-card.is-update .detail {
+  margin-top: 2px;
+}
+
+.update-version {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.flyout-card.is-update .update-actions {
+  grid-column: 2;
+  grid-row: 1;
+  gap: 8px;
+}
+
+/* Later as a plain button next to the accent one, as in the chosen layout. */
+.flyout-card.is-update #update-later {
+  background: var(--fill-control);
+  border: 1px solid var(--stroke-control);
+}
+
+.flyout-card.is-update #update-later:hover:not(:disabled) {
+  background: var(--fill-control-hover);
 }
 
 .flyout-card.is-error .preview {

@@ -37,8 +37,12 @@ const EXE_ASSET: &str = "snippy.exe";
 const SIGNATURE_ASSET: &str = "snippy.exe.sig";
 pub const AFTER_UPDATE_FLAG: &str = "--after-update=";
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+/// Every start checks once the PC has settled a little.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(20);
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Then once an hour while Snippy runs: one small GitHub API request each time.
+const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// A failed check (no network yet, a proxy, a GitHub hiccup) is retried sooner.
+const RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const PREVIOUS_INSTANCE_WAIT_MS: u32 = 15_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,14 +95,19 @@ pub fn start_background_checks(app: &tauri::AppHandle) {
                 .config()
                 .map(|config| config.behavior.check_updates)
                 .unwrap_or(false);
+            let mut wait = CHECK_INTERVAL;
             if enabled {
                 match check() {
                     Ok(status) if status.available => announce_once(&app),
                     Ok(_) => {}
-                    Err(error) => log::info!("Update check failed: {error}"),
+                    Err(error) => {
+                        log::info!("Update check failed: {error}; trying again in 10 minutes");
+                        wait = RETRY_INTERVAL;
+                    }
                 }
+                crate::tray::refresh_update(&app, offered_version());
             }
-            std::thread::sleep(CHECK_INTERVAL);
+            std::thread::sleep(wait);
         }
     });
 }
@@ -135,6 +144,13 @@ pub fn check() -> Result<UpdateStatus, String> {
             .map(|release| display_version(&release.version)),
         ..status(offered.as_ref())
     })
+}
+
+/// The version offered by the last check, as shown to the user, if any.
+pub fn offered_version() -> Option<String> {
+    lock(&AVAILABLE)
+        .as_ref()
+        .map(|release| display_version(&release.version))
 }
 
 fn status(offered: Option<&Release>) -> UpdateStatus {
@@ -184,7 +200,7 @@ pub fn announce_once(app: &tauri::AppHandle) {
         log::warn!("Could not announce the update: {error}");
         return;
     }
-    if let Err(error) = crate::overlay::show_flyout(app) {
+    if let Err(error) = crate::overlay::show_update_flyout(app) {
         log::warn!("Could not show the update flyout: {error}");
     }
 }

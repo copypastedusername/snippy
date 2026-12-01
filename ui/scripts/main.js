@@ -14,6 +14,8 @@ let invokeCommand = null;
 let listenEvent = null;
 let config = null;
 let autostartEnabled = false;
+// False on a standard Windows account, where "Run as administrator" cannot apply.
+let administratorAccount = true;
 let currentMode = 'rectangle';
 let configVersion = 0;
 let pendingWrites = 0;
@@ -124,12 +126,14 @@ function reportError(error) {
   setStatus(errorMessage(error), 'error');
 }
 
-/** The key that snips right now: the mode's own hotkey, or a Windows key in "only these keys". */
+/**
+ * The one key shown as the reminder: Win+Shift+S when Snippy takes it (Settings), else Print Screen
+ * when it takes that, else the mode's own hotkey. Windows' keys snip in the selected mode.
+ */
 function activeHotkey() {
   const behavior = config?.behavior;
-  if (behavior?.windows_shortcuts_only && (behavior.handle_screenclip || behavior.handle_print_screen)) {
-    return behavior.handle_screenclip ? 'Win+Shift+S' : 'Print Screen';
-  }
+  if (behavior?.handle_screenclip) return 'Win+Shift+S';
+  if (behavior?.handle_print_screen) return 'Print Screen';
   return config?.hotkeys?.[currentMode] || '';
 }
 
@@ -375,7 +379,10 @@ async function refreshWindowsShortcutStatus() {
 // Elevation is silent when the logon task exists, because Task Scheduler already registers it with
 // the highest available privileges; the UAC prompt is only the fallback without autostart.
 function updateElevationNote() {
-  if (!config?.behavior.run_as_admin) {
+  if (!administratorAccount) {
+    elements.adminNote.textContent =
+      'This Windows account is not an administrator, so Snippy runs without admin rights and never asks.';
+  } else if (!config?.behavior.run_as_admin) {
     elements.adminNote.textContent = 'Needed for hotkeys inside full-screen games.';
   } else if (autostartEnabled) {
     elements.adminNote.textContent =
@@ -508,6 +515,14 @@ async function runRecentCommand(command, item, successMessage, refresh = false) 
   showSuccess(successMessage);
 }
 
+/** Quick actions: the QR codes or the text in a recent snip go to the clipboard. */
+async function scanRecent(item, kind) {
+  setStatus(kind === 'qr' ? 'Looking for QR codes…' : 'Reading text…', 'loading');
+  const result = await call('scan_capture', { path: item.path, kind });
+  if (result === INVOKE_FAILED) return;
+  showSuccess(`${result.title}: ${result.detail}`);
+}
+
 async function copyRecentPath(path) {
   try {
     if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable.');
@@ -527,6 +542,9 @@ function recentContextMenuItems(item) {
     { label: 'Copy image', icon: 'image', run: () => runRecentCommand('copy_capture', item, 'Copied to clipboard') },
     { label: 'Copy path', icon: 'link', run: () => copyRecentPath(item.path) },
     { label: 'Show in folder', icon: 'folder', run: () => runRecentCommand('reveal_path', item, `Showing ${name} in folder`) },
+    { heading: 'Quick actions' },
+    { label: 'Scan QR code', icon: 'qr-scan', run: () => scanRecent(item, 'qr') },
+    { label: 'Scan for text', icon: 'text-scan', run: () => scanRecent(item, 'text') },
     { label: 'Delete', icon: 'delete', danger: true, run: () => runRecentCommand('delete_capture', item, `Moved ${name} to the Recycle Bin`, true) },
   ];
 }
@@ -940,6 +958,11 @@ async function setupEventListeners() {
     }),
     listenEvent('capture-failed', (event) => setStatus(errorMessage(event.payload), 'error')),
     listenEvent('recents-changed', () => { void refreshRecents(); }),
+    // The pop-up closes by itself; Settings keeps the offer until it is installed.
+    listenEvent('update-available', (event) => {
+      const notice = event.payload;
+      describeUpdate({ current: notice.current, latest: notice.version, available: true, rebuild: notice.rebuild });
+    }),
     listenEvent('capture-cancelled', () => showSuccess('Capture cancelled')),
     listenEvent('shortcut-errors', (event) => {
       const failed = Array.isArray(event.payload) ? event.payload.join(', ') : '';
@@ -984,11 +1007,19 @@ async function initialize() {
   reportReady();
   void refreshWindowsShortcutStatus();
 
-  const [autostart, elevated] = await Promise.all([call('get_autostart'), call('is_elevated')]);
+  const [autostart, elevated, administrator] = await Promise.all([
+    call('get_autostart'),
+    call('is_elevated'),
+    call('is_administrator_account'),
+  ]);
   if (autostart !== INVOKE_FAILED) {
     autostartEnabled = autostart;
     elements.autostartSwitch.checked = autostart;
   }
+  if (administrator !== INVOKE_FAILED) {
+    administratorAccount = administrator;
+  }
+  updateElevationNote();
   if (elevated !== INVOKE_FAILED) {
     elements.elevatedNote.textContent = elevated ? 'This process is elevated.' : 'This process is not elevated.';
   }

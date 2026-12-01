@@ -16,6 +16,7 @@ mod ocr;
 mod overlay;
 mod placement;
 mod recents;
+mod scan;
 mod screen;
 mod screenclip;
 mod shortcuts;
@@ -35,7 +36,7 @@ use screen::{Frame, MonitorInfo};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard, RwLock};
 use tauri::Manager;
-use winlist::WindowEntry;
+use winlist::{Region, WindowEntry};
 
 /// Everything captured for one snip, kept while the overlay is open.
 pub struct CaptureSession {
@@ -43,6 +44,8 @@ pub struct CaptureSession {
     pub frame: Frame,
     pub mode: CaptureMode,
     pub windows: Vec<WindowEntry>,
+    /// Controls, client areas and windows offered on Alt + hover, in the order they are tried.
+    pub regions: Vec<Region>,
     pub monitors: Vec<MonitorInfo>,
 }
 
@@ -390,6 +393,11 @@ pub fn run() {
             commands::overlay_ready,
             commands::finish_rect,
             commands::finish_freeform,
+            commands::finish_colour,
+            commands::finish_drawn,
+            commands::scan_capture,
+            commands::editor_qr,
+            commands::finish_scan,
             commands::finish_window,
             commands::finish_monitor,
             commands::recent_captures,
@@ -403,6 +411,7 @@ pub fn run() {
             commands::get_autostart,
             commands::set_autostart,
             commands::is_elevated,
+            commands::is_administrator_account,
             commands::hide_flyout,
             commands::open_default_apps,
             commands::preview_sound,
