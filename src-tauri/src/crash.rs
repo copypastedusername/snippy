@@ -31,12 +31,13 @@ pub fn watch_startup() {
         if STARTED.load(Ordering::Acquire) {
             return;
         }
-        report("Snippy could not open its window: Microsoft Edge WebView2 did not respond. Updating or reinstalling the WebView2 Runtime usually fixes this.");
-        // The message box waits for the user; if the windows came up meanwhile, keep running.
-        if !STARTED.load(Ordering::Acquire) {
-            std::process::exit(1);
+        if report("Snippy could not open its window: Microsoft Edge WebView2 did not respond. Updating or reinstalling the WebView2 Runtime usually fixes this.") {
+            // The message box waits for the user; if the windows came up meanwhile, keep running.
+            if !STARTED.load(Ordering::Acquire) {
+                std::process::exit(1);
+            }
+            crate::trace::step("windows came up while the report was shown; Snippy keeps running");
         }
-        crate::trace::step("windows came up while the report was shown; Snippy keeps running");
     });
 }
 
@@ -62,17 +63,18 @@ pub fn install() {
     }));
 }
 
-/// Records a fatal error and tells the user where to find the details.
-pub fn report(problem: &str) {
+/// Records a fatal error and tells the user where to find the details. Returns `true` if this
+/// call showed the report (`false` when another fatal report is already open).
+pub fn report(problem: &str) -> bool {
     static REPORTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if REPORTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
+        return false;
     }
-    crate::trace::step(&format!("FAILED: {problem}"));
+    crate::trace::try_step(&format!("FAILED: {problem}"));
     let text = format!("{problem}\n\n{}", environment());
     let saved = append(&text);
     log::error!("{text}");
-    let hint = match (saved, crate::trace::path()) {
+    let hint = match (saved, crate::trace::try_path()) {
         (Some(path), Some(trace)) => format!(
             "\n\nDetails were saved to {}\nStartup steps: {}",
             path.display(),
@@ -82,6 +84,7 @@ pub fn report(problem: &str) {
         (None, _) => String::new(),
     };
     crate::elevation::show_error("Snippy", &format!("{problem}{hint}"));
+    true
 }
 
 /// Windows build and WebView2 version: the two facts every startup report needs.

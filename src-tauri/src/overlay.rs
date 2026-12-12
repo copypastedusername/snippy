@@ -1,6 +1,6 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 use tauri::webview::PageLoadEvent;
 use tauri::window::Color;
@@ -26,9 +26,10 @@ pub const OVERLAY: &str = "overlay";
 pub const FLYOUT: &str = "flyout";
 
 /// Flyout size in logical pixels; scaled by the DPI of the monitor it appears on.
-const FLYOUT_SIZE: (i64, i64) = (384, 156);
+/// Wide enough for all five action buttons in JetBrains Mono without clipping.
+const FLYOUT_SIZE: (i64, i64) = (424, 156);
 /// The update offer is a single row: the app name and version jump beside Later and Update.
-const UPDATE_FLYOUT_SIZE: (i64, i64) = (384, 92);
+const UPDATE_FLYOUT_SIZE: (i64, i64) = (424, 92);
 const FLYOUT_MARGIN: i64 = 16;
 
 const DISABLE_CONTEXT_MENU: &str =
@@ -47,6 +48,12 @@ static MAIN_PENDING: AtomicBool = AtomicBool::new(false);
 /// Set once the main page has rendered. The page can finish before setup asks to show the window,
 /// so its report must be remembered rather than lost.
 static MAIN_PAGE_READY: AtomicBool = AtomicBool::new(false);
+/// Set once the pre-warmed overlay has been hidden (or taken over by a real snip).
+static OVERLAY_PREWARM_DONE: AtomicBool = AtomicBool::new(false);
+/// Generation counter incremented on every prepare/hide so late placement checks ignore old snips.
+static OVERLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Generation counter incremented on every flyout show/hide so a queued show cannot resurrect it.
+static FLYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn create_windows(app: &tauri::App) -> Result<(), String> {
     // One WebView2 profile for every window, next to the rest of Snippy's machine-local data,
@@ -83,8 +90,6 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
     // Reopen on the screen it was last on (centred when that screen is gone).
     crate::placement::restore(&main);
 
-    let initial_page_loaded = Arc::new(AtomicBool::new(false));
-    let page_load_guard = initial_page_loaded.clone();
     let overlay =
         tauri::WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("overlay.html".into()))
             .title("Snippy Overlay")
@@ -103,7 +108,11 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
             .initialization_script(DISABLE_CONTEXT_MENU)
             .on_page_load(move |window, payload| {
                 if payload.event() == PageLoadEvent::Finished
-                    && !page_load_guard.swap(true, Ordering::AcqRel)
+                    && !OVERLAY_PREWARM_DONE.swap(true, Ordering::AcqRel)
+                    && !window
+                        .state::<crate::AppState>()
+                        .capturing
+                        .load(Ordering::Acquire)
                 {
                     if let Err(error) = window.hide() {
                         log::warn!("Could not hide the pre-warmed overlay: {error}");
@@ -173,27 +182,48 @@ fn disable_transitions(window: &tauri::WebviewWindow) {
 }
 
 pub fn hide_visible_snippy_windows(app: &tauri::AppHandle) -> bool {
-    let mut hidden_any = false;
-    for label in [MAIN, OVERLAY, FLYOUT] {
-        let Some(window) = app.get_webview_window(label) else {
-            continue;
-        };
-        if label == FLYOUT {
-            // Shown natively (see `show_without_focus`), so Tauri's own visibility state is stale.
-            hidden_any |= hide_natively(&window);
-            continue;
-        }
-        if window.is_visible().unwrap_or(false) {
-            hidden_any = true;
-            if label == OVERLAY {
-                let _ = window.set_always_on_top(false);
+    OVERLAY_PREWARM_DONE.store(true, Ordering::Release);
+    OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    FLYOUT_GENERATION.fetch_add(1, Ordering::AcqRel);
+
+    let hide_all = |handle: &tauri::AppHandle| -> bool {
+        let mut hidden_any = false;
+        for label in [MAIN, OVERLAY, FLYOUT] {
+            let Some(window) = handle.get_webview_window(label) else {
+                continue;
+            };
+            if label == FLYOUT {
+                hidden_any |= hide_natively(&window);
+                continue;
             }
-            if let Err(error) = window.hide() {
-                log::warn!("Could not hide {label} before capture: {error}");
+            if window.is_visible().unwrap_or(false) {
+                hidden_any = true;
+                if label == OVERLAY {
+                    let _ = window.set_always_on_top(false);
+                }
+                if let Err(error) = window.hide() {
+                    log::warn!("Could not hide {label} before capture: {error}");
+                }
             }
         }
+        hidden_any
+    };
+
+    // Hide every window synchronously on the UI thread before `HIDE_SETTLE` begins, so BitBlt
+    // cannot race queued hides and capture Snippy's own main window or flyout.
+    let (tx, rx) = mpsc::channel();
+    let main_app = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let _ = tx.send(hide_all(&main_app));
+        })
+        .is_ok()
+    {
+        rx.recv_timeout(Duration::from_millis(500))
+            .unwrap_or(false)
+    } else {
+        hide_all(app)
     }
-    hidden_any
 }
 
 fn overlay_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
@@ -209,19 +239,9 @@ pub fn prepare_overlay(
     origin: (i32, i32),
     size: (u32, u32),
 ) -> Result<(), String> {
+    OVERLAY_PREWARM_DONE.store(true, Ordering::Release);
+    let generation = OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let overlay = overlay_window(app)?;
-    // Move first: arriving on a monitor with another DPI makes Windows rescale the window, which
-    // must happen before the final physical size is set (and the position re-applied).
-    let place = |overlay: &tauri::WebviewWindow| {
-        overlay
-            .set_position(PhysicalPosition::new(origin.0, origin.1))
-            .map_err(|error| format!("Failed to position overlay: {error}"))
-    };
-    place(&overlay)?;
-    overlay
-        .set_size(PhysicalSize::new(size.0, size.1))
-        .map_err(|error| format!("Failed to size overlay: {error}"))?;
-    place(&overlay)?;
     *INTENDED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RECT {
@@ -230,7 +250,32 @@ pub fn prepare_overlay(
         right: origin.0 + size.0 as i32,
         bottom: origin.1 + size.1 as i32,
     });
-    keep_placed(&overlay, "prepared");
+    // Run position, size, and `keep_placed` sequentially on the main thread so Tauri's queued
+    // calls never overwrite `keep_placed` and `overlay-refresh` only fires after sizing completes.
+    let (tx, rx) = mpsc::channel();
+    let placed_window = overlay.clone();
+    overlay
+        .run_on_main_thread(move || {
+            let result = (|| -> Result<(), String> {
+                let place = |w: &tauri::WebviewWindow| {
+                    w.set_position(PhysicalPosition::new(origin.0, origin.1))
+                        .map_err(|error| format!("Failed to position overlay: {error}"))
+                };
+                place(&placed_window)?;
+                placed_window
+                    .set_size(PhysicalSize::new(size.0, size.1))
+                    .map_err(|error| format!("Failed to size overlay: {error}"))?;
+                place(&placed_window)?;
+                if OVERLAY_GENERATION.load(Ordering::Acquire) == generation {
+                    keep_placed(&placed_window, "prepared");
+                }
+                Ok(())
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|error| format!("Failed to schedule overlay placement: {error}"))?;
+    rx.recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "Timed out positioning the overlay".to_owned())??;
     app.emit("overlay-refresh", ())
         .map_err(|error| format!("Failed to refresh overlay: {error}"))
 }
@@ -244,9 +289,7 @@ pub fn overlay_visible(app: &tauri::AppHandle) -> bool {
 
 pub fn reveal_overlay(app: &tauri::AppHandle) -> Result<(), String> {
     let overlay = overlay_window(app)?;
-    if overlay.is_visible().unwrap_or(false) {
-        return Ok(());
-    }
+    let generation = OVERLAY_GENERATION.load(Ordering::Acquire);
     overlay
         .set_always_on_top(true)
         .map_err(|error| format!("Failed to make overlay topmost: {error}"))?;
@@ -256,7 +299,12 @@ pub fn reveal_overlay(app: &tauri::AppHandle) -> Result<(), String> {
     let focused = overlay
         .set_focus()
         .map_err(|error| format!("Failed to focus overlay: {error}"));
-    keep_placed(&overlay, "shown");
+    let shown_window = overlay.clone();
+    let _ = overlay.run_on_main_thread(move || {
+        if OVERLAY_GENERATION.load(Ordering::Acquire) == generation {
+            keep_placed(&shown_window, "shown");
+        }
+    });
     // Windows may still move or rescale the window a moment later (displays waking up, a DPI
     // change), so look again shortly after.
     let late = overlay.clone();
@@ -265,10 +313,19 @@ pub fn reveal_overlay(app: &tauri::AppHandle) -> Result<(), String> {
         .spawn(move || {
             for delay in OVERLAY_RECHECKS {
                 std::thread::sleep(delay);
-                if !late.is_visible().unwrap_or(false) {
+                if OVERLAY_GENERATION.load(Ordering::Acquire) != generation
+                    || !late.is_visible().unwrap_or(false)
+                {
                     return;
                 }
-                keep_placed(&late, "settled");
+                let check_window = late.clone();
+                let _ = late.run_on_main_thread(move || {
+                    if OVERLAY_GENERATION.load(Ordering::Acquire) == generation
+                        && check_window.is_visible().unwrap_or(false)
+                    {
+                        keep_placed(&check_window, "settled");
+                    }
+                });
             }
         });
     focused
@@ -329,6 +386,10 @@ fn keep_placed(window: &tauri::WebviewWindow, moment: &str) {
 }
 
 pub fn hide_overlay(app: &tauri::AppHandle) -> Result<(), String> {
+    OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    *INTENDED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     let Some(overlay) = app.get_webview_window(OVERLAY) else {
         return Ok(());
     };
@@ -385,13 +446,17 @@ fn place_flyout(app: &tauri::AppHandle, size: (i64, i64)) -> Result<(), String> 
     let width = size.0 * i64::from(dpi_x) / 96;
     let height = size.1 * i64::from(dpi_y) / 96;
     let margin = FLYOUT_MARGIN * i64::from(dpi_x) / 96;
-    let x = i64::from(info.rcWork.right) - width - margin;
-    let y = i64::from(info.rcWork.bottom) - height - margin;
+    let x = (i64::from(info.rcWork.right) - width - margin).max(i64::from(info.rcWork.left));
+    let y = (i64::from(info.rcWork.bottom) - height - margin).max(i64::from(info.rcWork.top));
     // Size, place and show on the window's own thread, in that order: from a worker, Tauri would
     // queue the size and position while the native show ran at once.
+    let generation = FLYOUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let shown = flyout.clone();
     flyout
         .run_on_main_thread(move || {
+            if FLYOUT_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
             // Move onto the target monitor first: a size set before the move would be rescaled when
             // the window crosses to a monitor with another DPI. Then size and place it for good.
             let position = PhysicalPosition::new(x as i32, y as i32);
@@ -401,6 +466,9 @@ fn place_flyout(app: &tauri::AppHandle, size: (i64, i64)) -> Result<(), String> 
                 .and_then(|()| shown.set_position(position));
             if let Err(error) = placed {
                 log::warn!("Could not place the flyout: {error}");
+            }
+            if FLYOUT_GENERATION.load(Ordering::Acquire) != generation {
+                return;
             }
             if let Err(error) = show_without_focus(&shown) {
                 log::warn!("{error}");
@@ -422,8 +490,17 @@ fn show_without_focus(window: &tauri::WebviewWindow) -> Result<(), String> {
 }
 
 pub fn hide_flyout(app: &tauri::AppHandle) -> Result<(), String> {
+    FLYOUT_GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Some(flyout) = app.get_webview_window(FLYOUT) {
-        hide_natively(&flyout);
+        let target = flyout.clone();
+        if flyout
+            .run_on_main_thread(move || {
+                let _ = hide_natively(&target);
+            })
+            .is_err()
+        {
+            hide_natively(&flyout);
+        }
     }
     Ok(())
 }
@@ -496,11 +573,20 @@ pub fn show_main(app: &tauri::AppHandle) -> Result<(), String> {
     let main = app
         .get_webview_window(MAIN)
         .ok_or_else(|| "Main window is unavailable".to_owned())?;
-    crate::placement::keep_on_screen(&main);
-    main.show()
-        .map_err(|error| format!("Failed to show main window: {error}"))?;
-    main.unminimize()
-        .map_err(|error| format!("Failed to restore main window: {error}"))?;
-    main.set_focus()
-        .map_err(|error| format!("Failed to focus main window: {error}"))
+    // Run show -> unminimize -> keep_on_screen -> focus sequentially on the UI thread so
+    // `keep_on_screen` never reads `(-32000, -32000)` before a queued `unminimize` runs.
+    let target = main.clone();
+    main.run_on_main_thread(move || {
+        if let Err(error) = target.show() {
+            log::warn!("Failed to show main window: {error}");
+        }
+        if let Err(error) = target.unminimize() {
+            log::warn!("Failed to restore main window: {error}");
+        }
+        crate::placement::keep_on_screen(&target);
+        if let Err(error) = target.set_focus() {
+            log::warn!("Failed to focus main window: {error}");
+        }
+    })
+    .map_err(|error| format!("Failed to schedule main window reveal: {error}"))
 }

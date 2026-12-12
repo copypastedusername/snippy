@@ -60,12 +60,31 @@ pub fn path() -> Option<PathBuf> {
         .and_then(|trace| trace.path.clone())
 }
 
+/// Non-blocking path lookup for crash reporting (avoids deadlocking if a panic happens inside `TRACE`).
+pub fn try_path() -> Option<PathBuf> {
+    TRACE
+        .try_lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|trace| trace.path.clone()))
+}
+
+/// Non-blocking step write for crash reporting.
+pub fn try_step(text: &str) {
+    if let Ok(mut guard) = TRACE.try_lock() {
+        write_step(guard.as_mut(), text);
+    }
+}
+
 /// Records one startup step.
 pub fn step(text: &str) {
     let mut guard = TRACE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(trace) = guard.as_mut() else {
+    write_step(guard.as_mut(), text);
+}
+
+fn write_step(trace: Option<&mut Trace>, text: &str) {
+    let Some(trace) = trace else {
         return;
     };
     // The pid tells apart launches that write at the same time (a second launch handing over).

@@ -67,10 +67,6 @@
 
   const SOURCE_RANK = { window: 0, frame: 1, pixel: 2 };
 
-  function gcd(a, b) {
-    return b === 0 ? a : gcd(b, a % b);
-  }
-
   /**
    * Prepares the frozen frame once per snip: the pixels (RGBA, borrowed), the visible faces of
    * windows (frame-local, topmost first) and the monitors with their scale.

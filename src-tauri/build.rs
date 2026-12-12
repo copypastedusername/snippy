@@ -12,6 +12,7 @@ fn main() {
         "editor_ocr",
         "editor_qr",
         "editor_pixels",
+        "editor_ready",
         "editor_unsaved",
         "finish_colour",
         "finish_drawn",

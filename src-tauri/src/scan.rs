@@ -91,21 +91,60 @@ pub fn read_text(area: &RgbaImage) -> Result<CopiedText, String> {
     })
 }
 
-/// The contents of every QR code found in the area.
+/// The contents of every QR code found in the area. Composites transparent pixels onto white so
+/// transparent PNG QR codes decode, and retries with a white quiet zone and inverted luma for
+/// tightly cropped or dark-mode QR codes.
 pub fn qr_codes(area: &RgbaImage) -> Vec<String> {
     let (width, height) = area.dimensions();
-    let mut prepared =
-        rqrr::PreparedImage::prepare_from_greyscale(width as usize, height as usize, |x, y| {
-            let [red, green, blue, _] = area.get_pixel(x as u32, y as u32).0;
-            // Rec. 601 luma, the weighting QR scanners use.
-            ((u32::from(red) * 299 + u32::from(green) * 587 + u32::from(blue) * 114) / 1000) as u8
-        });
-    prepared
-        .detect_grids()
-        .into_iter()
-        .filter_map(|grid| grid.decode().ok().map(|(_, content)| content))
-        .filter(|content| !content.is_empty())
-        .collect()
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let luma = |x: usize, y: usize| -> u8 {
+        let [red, green, blue, alpha] = area.get_pixel(x as u32, y as u32).0;
+        let composite = |channel: u8| -> u32 {
+            let a = u32::from(alpha);
+            (u32::from(channel) * a + 255 * (255 - a) + 127) / 255
+        };
+        let (r, g, b) = (composite(red), composite(green), composite(blue));
+        ((r * 299 + g * 587 + b * 114) / 1000) as u8
+    };
+    let decode_greyscale = |w: usize, h: usize, pixel: &dyn Fn(usize, usize) -> u8| -> Vec<String> {
+        let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, pixel);
+        prepared
+            .detect_grids()
+            .into_iter()
+            .filter_map(|grid| grid.decode().ok().map(|(_, content)| content))
+            .filter(|content| !content.is_empty())
+            .collect()
+    };
+
+    let found = decode_greyscale(width as usize, height as usize, &luma);
+    if !found.is_empty() {
+        return found;
+    }
+
+    // Retry with a small white quiet-zone border (helps tightly cropped QR codes).
+    let pad = 16usize;
+    let (pw, ph) = (width as usize + pad * 2, height as usize + pad * 2);
+    let found = decode_greyscale(pw, ph, &|x, y| {
+        if x < pad || y < pad || x >= pad + width as usize || y >= pad + height as usize {
+            255
+        } else {
+            luma(x - pad, y - pad)
+        }
+    });
+    if !found.is_empty() {
+        return found;
+    }
+
+    // Retry inverted for light-on-dark (dark-mode) QR codes.
+    decode_greyscale(pw, ph, &|x, y| {
+        if x < pad || y < pad || x >= pad + width as usize || y >= pad + height as usize {
+            255
+        } else {
+            255 - luma(x - pad, y - pad)
+        }
+    })
 }
 
 /// The first line, shortened for the flyout.

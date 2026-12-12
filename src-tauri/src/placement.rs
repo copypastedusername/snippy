@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{PhysicalPosition, PhysicalSize};
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONULL,
+    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
 
 /// Moves arrive continuously while dragging; the position is written once it settles.
@@ -29,6 +29,7 @@ struct Placement {
 }
 
 static LATEST: Mutex<Option<Placement>> = Mutex::new(None);
+static FILE_IO: Mutex<()> = Mutex::new(());
 static SAVE_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 fn path() -> PathBuf {
@@ -54,7 +55,10 @@ pub fn restore(window: &tauri::WebviewWindow) {
     let target = fit_into(saved, size, work_area);
     if let Err(error) = window.set_position(PhysicalPosition::new(target.x, target.y)) {
         log::warn!("Could not restore the window position: {error}");
+        return;
     }
+    // Crossing to a monitor with a different DPI rescales the window; re-fit with its actual size.
+    keep_on_screen(window);
 }
 
 /// Before the window is shown: if the screen it sits on has gone away (while it was hidden in the
@@ -90,6 +94,9 @@ pub fn keep_on_screen(window: &tauri::WebviewWindow) {
 }
 
 fn forget() {
+    let _io = FILE_IO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     *LATEST
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
@@ -117,6 +124,9 @@ pub fn remember(position: PhysicalPosition<i32>) {
     std::thread::spawn(|| {
         std::thread::sleep(SAVE_DELAY);
         SAVE_SCHEDULED.store(false, Ordering::Release);
+        let _io = FILE_IO
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let latest = *LATEST
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -134,22 +144,32 @@ fn save(placement: Placement) {
         .and_then(|()| {
             serde_json::to_vec(&placement)
                 .map_err(std::io::Error::other)
-                .and_then(|json| std::fs::write(&path, json))
+                .and_then(|json| {
+                    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+                    std::fs::write(&temp, json)?;
+                    if let Err(error) = std::fs::rename(&temp, &path) {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(error);
+                    }
+                    Ok(())
+                })
         });
     if let Err(error) = result {
         log::warn!("Could not remember the window position: {error}");
     }
 }
 
-/// The work area of the monitor under the middle of the window's top edge, if any.
+/// The work area of the monitor intersecting the window rectangle, if any.
 fn work_area_at(at: Placement, size: PhysicalSize<u32>) -> Option<RECT> {
-    let point = POINT {
-        x: at.x.saturating_add((size.width / 2) as i32),
-        y: at.y.saturating_add(16),
+    let rect = RECT {
+        left: at.x,
+        top: at.y,
+        right: at.x.saturating_add(i32::try_from(size.width).unwrap_or(i32::MAX)),
+        bottom: at.y.saturating_add(i32::try_from(size.height).unwrap_or(i32::MAX)),
     };
     // SAFETY: plain Win32 queries; `info` is sized as the API requires.
     unsafe {
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
         if monitor.is_invalid() {
             return None;
         }

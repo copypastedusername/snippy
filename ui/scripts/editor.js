@@ -17,7 +17,11 @@ const EMOJI = [
   '❤️', '💔', '👉', '👈', '👆', '👇', '🚀', '🎉',
 ];
 const TOOLS = ['select', 'pen', 'highlighter', 'arrow', 'line', 'rect', 'ellipse', 'text', 'emoji', 'blur', 'crop'];
-const TOOL_KEYS = { v: 'select', p: 'pen', h: 'highlighter', a: 'arrow', l: 'line', r: 'rect', e: 'ellipse', t: 'text', m: 'emoji', b: 'blur', c: 'crop' };
+// Physical key codes so shortcuts work on Russian and every other non-Latin keyboard layout.
+const TOOL_CODES = {
+  KeyV: 'select', KeyP: 'pen', KeyH: 'highlighter', KeyA: 'arrow', KeyL: 'line',
+  KeyR: 'rect', KeyE: 'ellipse', KeyT: 'text', KeyM: 'emoji', KeyB: 'blur', KeyC: 'crop',
+};
 const STROKE_TOOLS = new Set(['pen', 'highlighter', 'arrow', 'line', 'rect', 'ellipse']);
 const OUTLINE_TOOLS = new Set(['arrow', 'line', 'rect', 'ellipse', 'text', 'pen']);
 const HISTORY_LIMIT = 100;
@@ -42,20 +46,21 @@ const prefs = Object.assign({
   emoji: '👍', ocrLanguage: '',
 }, readPrefs());
 
-const doc = { id: null, image: null, base: null, width: 0, height: 0, name: '', marks: [], crop: null };
+const doc = { id: null, base: null, width: 0, height: 0, name: '', marks: [], crop: null };
 const view = { zoom: 1, fit: true };
 const history = { past: [], future: [] };
 /** Each history entry gets a revision number; the saved one is remembered to know what is unsaved. */
 let nextRevision = 1;
 let savedRevision = 0;
 let reportedUnsaved = false;
-let exporting = false;
+let exportingDocumentId = null;
 let ocrRequest = 0; // counts text recognition requests, so only the latest one's answer is shown
 let selection = null; // index into doc.marks
 let draft = null; // mark being drawn, or { kind: 'crop' | 'move', ... }
 let cropDraft = null;
 let ocr = { active: false, result: null, language: null };
 let loadGeneration = 0; // counts loaded pictures, so a late text result for an older one is dropped
+let colorPreview = null; // { index, before } while native color picker is open
 
 function readPrefs() {
   try { return JSON.parse(localStorage.getItem(PREFS_KEY)) || {}; } catch { return {}; }
@@ -151,10 +156,15 @@ function touches(mark, point, slack) {
     case 'ellipse': {
       const rx = mark.w / 2; const ry = mark.h / 2;
       if (rx <= 0 || ry <= 0) return false;
-      const nx = (point.x - (mark.x + rx)) / rx; const ny = (point.y - (mark.y + ry)) / ry;
-      const radial = Math.hypot(nx, ny);
-      const band = reach / Math.min(rx, ry);
-      return mark.fill ? radial <= 1 + band : Math.abs(radial - 1) <= band;
+      const dx = point.x - (mark.x + rx);
+      const dy = point.y - (mark.y + ry);
+      const outer = (dx / (rx + reach)) ** 2 + (dy / (ry + reach)) ** 2;
+      if (outer > 1) return false;
+      if (mark.fill) return true;
+      const innerX = rx - reach;
+      const innerY = ry - reach;
+      if (innerX <= 0 || innerY <= 0) return true;
+      return (dx / innerX) ** 2 + (dy / innerY) ** 2 >= 1;
     }
     default: {
       // Text, emoji and pixelated areas are solid: anywhere in their box counts.
@@ -190,10 +200,16 @@ function render() {
   const dpr = window.devicePixelRatio || 1;
   const cssW = Math.max(1, Math.round(a.w * view.zoom));
   const cssH = Math.max(1, Math.round(a.h * view.zoom));
-  if (el.canvas.width !== Math.round(cssW * dpr) || el.canvas.height !== Math.round(cssH * dpr)) {
-    el.canvas.width = Math.round(cssW * dpr); el.canvas.height = Math.round(cssH * dpr);
-    el.canvas.style.width = `${cssW}px`; el.canvas.style.height = `${cssH}px`;
-    el.sheet.style.width = `${cssW}px`; el.sheet.style.height = `${cssH}px`;
+  const backingW = Math.round(cssW * dpr);
+  const backingH = Math.round(cssH * dpr);
+  if (el.canvas.width !== backingW || el.canvas.height !== backingH) {
+    el.canvas.width = backingW; el.canvas.height = backingH;
+  }
+  const cssWidthPx = `${cssW}px`;
+  const cssHeightPx = `${cssH}px`;
+  if (el.canvas.style.width !== cssWidthPx || el.canvas.style.height !== cssHeightPx) {
+    el.canvas.style.width = cssWidthPx; el.canvas.style.height = cssHeightPx;
+    el.sheet.style.width = cssWidthPx; el.sheet.style.height = cssHeightPx;
   }
   ctx.setTransform(dpr * view.zoom, 0, 0, dpr * view.zoom, -a.x * dpr * view.zoom, -a.y * dpr * view.zoom);
   ctx.imageSmoothingEnabled = view.zoom < 1;
@@ -243,7 +259,9 @@ function reportUnsaved() {
 }
 function restore(state) {
   const sameCrop = JSON.stringify(state.crop) === JSON.stringify(doc.crop);
+  revertColorPreview();
   cancelDraft();
+  setEmojiPicker(false);
   doc.marks = state.marks; doc.crop = state.crop; selection = null; cropDraft = null; ocr.result = null;
   // Recognised words belong to the picture before the undo; take them off the screen.
   if (ocr.active) void setOcr(false);
@@ -260,8 +278,10 @@ function updateHistoryButtons() { el.undo.disabled = history.past.length < 2; el
 
 function setTool(tool) {
   if (!TOOLS.includes(tool)) return;
+  revertColorPreview();
   cancelDraft();
   commitTextEditor();
+  setEmojiPicker(false);
   if (prefs.tool === 'crop' && tool !== 'crop') { cropDraft = null; }
   prefs.tool = tool; savePrefs();
   if (tool !== 'select') selection = null;
@@ -320,6 +340,16 @@ function setSizePreference(value) {
   savePrefs();
 }
 
+function revertColorPreview() {
+  if (!colorPreview) return;
+  const { index, before } = colorPreview;
+  colorPreview = null;
+  if (doc.marks[index] && 'color' in doc.marks[index]) {
+    doc.marks[index] = { ...doc.marks[index], color: before };
+    render();
+  }
+}
+
 function buildPalette() {
   for (const color of COLORS) {
     const swatch = document.createElement('button');
@@ -333,19 +363,23 @@ function buildPalette() {
   const input = document.createElement('input'); input.type = 'color';
   el.customColor = input;
   // While the picker is dragged the selected mark only previews; the choice is one undo step.
-  let before = null;
   input.addEventListener('input', () => {
     if (selection !== null && doc.marks[selection] && 'color' in doc.marks[selection]) {
-      before ??= doc.marks[selection].color;
+      if (!colorPreview || colorPreview.index !== selection) {
+        colorPreview = { index: selection, before: doc.marks[selection].color };
+      }
       doc.marks[selection] = { ...doc.marks[selection], color: input.value };
       render();
     }
   });
   input.addEventListener('change', () => {
-    if (before !== null && selection !== null && doc.marks[selection]) doc.marks[selection] = { ...doc.marks[selection], color: before };
-    before = null;
+    if (colorPreview && doc.marks[colorPreview.index]) {
+      doc.marks[colorPreview.index] = { ...doc.marks[colorPreview.index], color: colorPreview.before };
+    }
+    colorPreview = null;
     setColor(input.value);
   });
+  input.addEventListener('blur', revertColorPreview);
   custom.append(input); el.colors.append(custom);
 }
 
@@ -379,9 +413,16 @@ function buildEmojiPicker() {
     el.emojiGrid.append(button);
   }
   el.emojiButton.addEventListener('click', () => {
-    const rect = el.emojiButton.getBoundingClientRect();
-    el.emojiPicker.style.left = `${rect.left}px`; el.emojiPicker.style.top = `${rect.bottom + 6}px`;
-    setEmojiPicker(el.emojiPicker.hidden);
+    const opening = el.emojiPicker.hidden;
+    setEmojiPicker(opening);
+    if (opening) {
+      const rect = el.emojiButton.getBoundingClientRect();
+      const pickerRect = el.emojiPicker.getBoundingClientRect();
+      const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - pickerRect.width - 8));
+      const top = Math.min(Math.max(8, rect.bottom + 6), Math.max(8, window.innerHeight - pickerRect.height - 8));
+      el.emojiPicker.style.left = `${Math.round(left)}px`;
+      el.emojiPicker.style.top = `${Math.round(top)}px`;
+    }
   });
   el.emojiPicker.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !event.isComposing) { event.stopPropagation(); setEmojiPicker(false); el.emojiButton.focus(); }
@@ -435,19 +476,37 @@ el.canvas.addEventListener('pointerdown', (event) => {
   if (activePointer !== null && activePointer !== event.pointerId) return;
   const p = toImage(event);
   const tool = prefs.tool;
-  if (tool === 'text') { openTextEditor(p); event.preventDefault(); return; }
+  if (tool === 'text') {
+    const existingIndex = hit(p);
+    if (existingIndex !== null && doc.marks[existingIndex].type === 'text') {
+      const mark = doc.marks.splice(existingIndex, 1)[0];
+      selection = null; updateOptions(); render();
+      openTextEditor({ x: mark.x, y: mark.y }, mark, existingIndex);
+    } else {
+      openTextEditor(p);
+    }
+    event.preventDefault();
+    return;
+  }
   commitTextEditor();
   if (tool === 'emoji') {
     doc.marks.push({ type: 'emoji', x: p.x, y: p.y, char: prefs.emoji, size: prefs.emojiSize });
     commit(); render(); return;
   }
-  el.canvas.setPointerCapture(event.pointerId);
-  activePointer = event.pointerId;
   if (tool === 'select') {
+    revertColorPreview();
     selection = hit(p);
-    draft = selection === null ? null : { kind: 'move', start: p, original: doc.marks[selection], moved: false };
+    if (selection !== null) {
+      el.canvas.setPointerCapture(event.pointerId);
+      activePointer = event.pointerId;
+      draft = { kind: 'move', start: p, original: doc.marks[selection], moved: false };
+    } else {
+      draft = null;
+    }
     updateOptions(); render(); return;
   }
+  el.canvas.setPointerCapture(event.pointerId);
+  activePointer = event.pointerId;
   if (tool === 'crop') { draft = { kind: 'crop', start: p }; cropDraft = { x: p.x, y: p.y, w: 0, h: 0 }; render(); return; }
   draft = { kind: 'draw', start: p, mark: newMark(tool, p) };
 });
@@ -526,7 +585,9 @@ el.canvas.addEventListener('pointercancel', (event) => {
   cancelDraft(); render();
 });
 el.canvas.addEventListener('lostpointercapture', (event) => {
-  if (event.pointerId === activePointer && draft) { cancelDraft(); render(); }
+  if (event.pointerId !== activePointer) return;
+  if (draft) { cancelDraft(); render(); }
+  else activePointer = null;
 });
 el.canvas.addEventListener('dblclick', (event) => {
   // Only the select and text tools reopen text: with a drawing tool the clicks drew something.
@@ -589,8 +650,10 @@ el.textEditor.addEventListener('input', () => { autosizeText(); reportUnsaved();
 el.textEditor.addEventListener('keydown', (event) => {
   // An input method (Chinese, Japanese…) uses Enter and Escape for its own candidates.
   if (event.isComposing || event.keyCode === 229) return;
-  // Saving and copying still work while typing: the text is finished first.
-  if (event.ctrlKey && (event.key.toLowerCase() === 's')) { event.preventDefault(); commitTextEditor(); void exportImage(event.shiftKey ? 'save-as' : 'save'); return; }
+  // Saving and copying still work while typing (layout-independent via event.code).
+  if (event.ctrlKey && !event.altKey && !event.metaKey && event.code === 'KeyS') {
+    event.preventDefault(); commitTextEditor(); void exportImage(event.shiftKey ? 'save-as' : 'save'); return;
+  }
   event.stopPropagation();
   if (event.key === 'Escape') { el.textEditor.value = textAnchor?.existing?.text ?? ''; commitTextEditor(); }
   if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); commitTextEditor(); }
@@ -622,6 +685,7 @@ async function loadLanguages() {
 }
 
 async function setOcr(active) {
+  setEmojiPicker(false);
   ocr.active = active;
   el.textButton.setAttribute('aria-pressed', String(active));
   el.textLayer.hidden = !active;
@@ -683,10 +747,11 @@ function layoutTextLayer() {
     if (lineIndex < ocr.result.lines.length - 1) fragment.append(document.createTextNode('\n'));
   });
   el.textLayer.replaceChildren(fragment);
-  // Stretch each word to its measured box so the selection matches the picture.
-  for (const span of el.textLayer.querySelectorAll('.ocr-word')) {
-    const natural = span.getBoundingClientRect().width || 1;
-    span.style.transform = `scaleX(${Number(span.dataset.width) / natural})`;
+  // Batch layout reads before style writes so zooming triggers 1 reflow instead of N.
+  const spans = [...el.textLayer.querySelectorAll('.ocr-word')];
+  const widths = spans.map((span) => span.getBoundingClientRect().width || 1);
+  for (let i = 0; i < spans.length; i += 1) {
+    spans[i].style.transform = `scaleX(${Number(spans[i].dataset.width) / widths[i]})`;
   }
 }
 
@@ -715,11 +780,11 @@ async function flatten() {
 
 async function exportImage(action) {
   commitTextEditor();
-  if (!doc.base || exporting) return;
-  exporting = true;
+  if (!doc.base || exportingDocumentId === doc.id) return;
   // What is being exported, fixed now: edits or another picture may follow while it encodes.
   const revision = currentRevision();
   const documentId = doc.id;
+  exportingDocumentId = documentId;
   try {
     setStatus(action === 'copy' ? 'Copying…' : 'Saving…');
     const png = await flatten();
@@ -732,9 +797,9 @@ async function exportImage(action) {
     // Copied or saved, this state of the picture is safe to close without asking.
     if (action === 'copy' || path) { savedRevision = revision; reportUnsaved(); }
   } catch (error) {
-    setStatus(errorText(error), true);
+    if (doc.id === documentId) setStatus(errorText(error), true);
   } finally {
-    exporting = false;
+    if (exportingDocumentId === documentId) exportingDocumentId = null;
   }
 }
 
@@ -769,33 +834,43 @@ window.addEventListener('resize', () => { if (view.fit) fit(); });
 
 // ---------- keyboard ----------
 
+// Prevent the browser context menu (Reload would silently wipe unsaved edits), while keeping
+// native copy/paste inside text inputs.
+document.addEventListener('contextmenu', (event) => {
+  const target = event.target;
+  if (target === el.textEditor || target === el.emojiInput) return;
+  event.preventDefault();
+}, true);
+
 const TYPING_INPUTS = new Set(['text', 'search', 'email', 'url', 'number', 'password']);
 document.addEventListener('keydown', (event) => {
   const target = event.target;
-  if ((target instanceof HTMLInputElement && TYPING_INPUTS.has(target.type)) || target instanceof HTMLSelectElement || event.isComposing) return;
+  if ((target instanceof HTMLInputElement && TYPING_INPUTS.has(target.type)) || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement || event.isComposing) return;
+  const code = event.code;
   const key = event.key.toLowerCase();
-  if (event.ctrlKey && key === 'z') { event.preventDefault(); event.shiftKey ? redo() : undo(); return; }
-  if (event.ctrlKey && key === 'y') { event.preventDefault(); redo(); return; }
-  if (event.ctrlKey && key === 's') { event.preventDefault(); void exportImage(event.shiftKey ? 'save-as' : 'save'); return; }
-  if (event.ctrlKey && key === 'c') {
+  const ctrlOnly = event.ctrlKey && !event.altKey && !event.metaKey;
+  if (ctrlOnly && code === 'KeyZ') { event.preventDefault(); event.shiftKey ? redo() : undo(); return; }
+  if (ctrlOnly && code === 'KeyY') { event.preventDefault(); redo(); return; }
+  if (ctrlOnly && code === 'KeyS') { event.preventDefault(); void exportImage(event.shiftKey ? 'save-as' : 'save'); return; }
+  if (ctrlOnly && code === 'KeyC') {
     if (ocr.active && String(window.getSelection())) return; // native copy of the selected words
     event.preventDefault(); void exportImage('copy'); return;
   }
-  if (event.ctrlKey && key === 'a' && ocr.active) { event.preventDefault(); window.getSelection()?.selectAllChildren(el.textLayer); return; }
-  if (event.ctrlKey && (key === '=' || key === '+')) { event.preventDefault(); zoomBy(1.25); return; }
-  if (event.ctrlKey && key === '-') { event.preventDefault(); zoomBy(0.8); return; }
-  if (event.ctrlKey && key === '0') { event.preventDefault(); fit(); return; }
+  if (ctrlOnly && code === 'KeyA' && ocr.active) { event.preventDefault(); window.getSelection()?.selectAllChildren(el.textLayer); return; }
+  if (ctrlOnly && (code === 'Equal' || code === 'NumpadAdd' || key === '=' || key === '+')) { event.preventDefault(); zoomBy(1.25); return; }
+  if (ctrlOnly && (code === 'Minus' || code === 'NumpadSubtract' || key === '-')) { event.preventDefault(); zoomBy(0.8); return; }
+  if (ctrlOnly && (code === 'Digit0' || code === 'Numpad0' || key === '0')) { event.preventDefault(); fit(); return; }
   if (event.ctrlKey || event.altKey || event.metaKey) return;
-  if ((key === 'delete' || key === 'backspace') && selection !== null) { cancelDraft(); doc.marks.splice(selection, 1); selection = null; commit(); updateOptions(); render(); return; }
+  if ((key === 'delete' || key === 'backspace') && selection !== null) { revertColorPreview(); cancelDraft(); doc.marks.splice(selection, 1); selection = null; commit(); updateOptions(); render(); return; }
   // Enter on a focused button presses that button; on the picture it applies the crop.
   if (key === 'enter' && prefs.tool === 'crop' && !(target instanceof HTMLButtonElement)) { applyCrop(); return; }
   if (key === 'escape') {
     if (!el.emojiPicker.hidden) { setEmojiPicker(false); return; }
     if (ocr.active) { void setOcr(false); return; }
-    cancelDraft(); selection = null; cropDraft = null; updateOptions(); render(); return;
+    revertColorPreview(); cancelDraft(); selection = null; cropDraft = null; updateOptions(); render(); return;
   }
-  if (key === 'o') { if (!el.textButton.disabled) void setOcr(!ocr.active); return; }
-  if (TOOL_KEYS[key] && !(target instanceof HTMLInputElement && target.type === 'color')) setTool(TOOL_KEYS[key]);
+  if (code === 'KeyO') { if (!el.textButton.disabled) void setOcr(!ocr.active); return; }
+  if (TOOL_CODES[code] && !(target instanceof HTMLInputElement && target.type === 'color')) setTool(TOOL_CODES[code]);
 });
 // Moving between monitors changes the pixel ratio: redraw sharp at the same zoom.
 matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener?.('change', function onRatio() {
@@ -829,29 +904,36 @@ function bind() {
 
 async function load() {
   const generation = ++loadGeneration;
-  const info = await invoke('editor_info');
-  // The pixels of exactly this document; if another picture was opened meanwhile, that load wins.
-  const buffer = await invoke('editor_pixels', { document: info.id });
-  if (generation !== loadGeneration) return;
-  const pixels = new Uint8ClampedArray(buffer);
-  if (pixels.length !== info.width * info.height * 4) throw new Error('The image data is incomplete');
-  doc.image = new ImageData(pixels, info.width, info.height);
-  doc.base = document.createElement('canvas');
-  doc.base.width = info.width; doc.base.height = info.height;
-  doc.base.getContext('2d').putImageData(doc.image, 0, 0);
-  // A text box still open belongs to the previous picture: close it without keeping its text.
-  textAnchor = null; el.textEditor.hidden = true; cancelDraft(); setEmojiPicker(false);
-  Object.assign(doc, { id: info.id, width: info.width, height: info.height, name: info.name, marks: [], crop: null });
-  history.past = [snapshot()]; history.future = []; updateHistoryButtons();
-  savedRevision = currentRevision(); reportedUnsaved = true; reportUnsaved();
-  ocrRequest += 1;
-  selection = null; cropDraft = null; ocr = { active: false, result: null, language: null };
-  el.textLayer.hidden = true; el.textLayer.replaceChildren(); el.textButton.setAttribute('aria-pressed', 'false');
-  el.ocrStatus.textContent = '';
-  updateOptions();
-  document.title = 'Snippy | Editor';
-  setStatus(info.path ?? 'Unsaved snip — Save stores it in your screenshots folder.');
-  fit();
+  try {
+    const info = await invoke('editor_info');
+    if (generation !== loadGeneration) return;
+    // The pixels of exactly this document; if another picture was opened meanwhile, that load wins.
+    const buffer = await invoke('editor_pixels', { document: info.id });
+    if (generation !== loadGeneration) return;
+    const pixels = new Uint8ClampedArray(buffer);
+    if (pixels.length !== info.width * info.height * 4) throw new Error('The image data is incomplete');
+    const image = new ImageData(pixels, info.width, info.height);
+    doc.base = document.createElement('canvas');
+    doc.base.width = info.width; doc.base.height = info.height;
+    doc.base.getContext('2d').putImageData(image, 0, 0);
+    // A text box still open belongs to the previous picture: close it without keeping its text.
+    colorPreview = null;
+    textAnchor = null; el.textEditor.hidden = true; cancelDraft(); setEmojiPicker(false);
+    Object.assign(doc, { id: info.id, width: info.width, height: info.height, name: info.name, marks: [], crop: null });
+    history.past = [snapshot()]; history.future = []; updateHistoryButtons();
+    savedRevision = currentRevision(); reportedUnsaved = true; reportUnsaved();
+    ocrRequest += 1;
+    selection = null; cropDraft = null; ocr = { active: false, result: null, language: null };
+    el.textLayer.hidden = true; el.textLayer.replaceChildren(); el.textButton.setAttribute('aria-pressed', 'false');
+    el.ocrStatus.textContent = '';
+    updateOptions();
+    document.title = 'Snippy | Editor';
+    setStatus(info.path ?? 'Unsaved snip — Save stores it in your screenshots folder.');
+    fit();
+  } catch (error) {
+    if (generation !== loadGeneration) return;
+    setStatus(errorText(error), true);
+  }
 }
 
 async function start() {
@@ -859,11 +941,13 @@ async function start() {
   buildPalette(); buildEmojiPicker(); bind();
   setTool(prefs.tool);
   void loadLanguages();
-  await listen('editor-load', () => load().catch((error) => setStatus(errorText(error), true)));
-  try { await load(); } catch (error) { setStatus(errorText(error), true); }
-  // Shown only once the picture is painted, so the window never opens empty.
-  const current = tauri.window.getCurrentWindow();
-  await current.show(); await current.setFocus();
+  await listen('editor-load', () => { void load(); });
+  try {
+    await load();
+  } finally {
+    // Shown even if `load()` failed, so the window never stays invisible with an unseen error.
+    await invoke('editor_ready').catch(() => {});
+  }
 }
 
 start().catch((error) => setStatus(errorText(error), true));

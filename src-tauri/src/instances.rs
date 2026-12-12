@@ -16,7 +16,7 @@
 //! recognised as an older version and offered to be replaced.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -33,8 +33,9 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, DefWindowProcW, FindWindowW, GetWindowThreadProcessId,
-    SendMessageTimeoutW, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, WM_COPYDATA,
+    ChangeWindowMessageFilterEx, DefWindowProcW, DestroyWindow, FindWindowW,
+    GetWindowThreadProcessId, PostQuitMessage, SendMessageTimeoutW, MSGFLT_ALLOW, SMTO_ABORTIFHUNG,
+    SMTO_ERRORONEXIT, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
 };
 
 const MUTEX: &str = "Local\\Snippy.Instance";
@@ -54,8 +55,13 @@ const GRACE: Duration = Duration::from_secs(30);
 const SEND_TIMEOUT_MS: u32 = 3000;
 const RETRY: Duration = Duration::from_millis(400);
 
+/// Maximum accepted `WM_COPYDATA` payload (Windows command lines are capped at 32,767 UTF-16 units).
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
 static READY: AtomicBool = AtomicBool::new(false);
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static SESSION_MUTEX: Mutex<Option<isize>> = Mutex::new(None);
+static RECEIVER_WINDOW: Mutex<Option<crate::hidden_window::HiddenWindow>> = Mutex::new(None);
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -113,8 +119,8 @@ fn become_primary() -> Outcome {
     Outcome::Primary
 }
 
-/// Creates the session mutex; true when no other copy had it. The handle stays open for the life
-/// of the process (Windows releases it when Snippy exits, also after a crash).
+/// Creates the session mutex; true when no other copy had it. The handle is stored so it can be
+/// released cleanly before an elevated hand-over or when exiting.
 fn take_mutex() -> bool {
     let name = wide(MUTEX);
     // SAFETY: the name is NUL-terminated. The handle is kept open only when this process created
@@ -128,11 +134,42 @@ fn take_mutex() -> bool {
                 }
                 false
             } else {
+                if let Ok(mut guard) = SESSION_MUTEX.lock() {
+                    *guard = Some(handle.0 as isize);
+                }
                 true
             }
         }
         // A mutex we may not open belongs to an elevated copy of ourselves.
         Err(_) => false,
+    }
+}
+
+/// Returns the live receiver window handle while this process owns the session, for Win32 APIs
+/// like `OpenClipboard` that expect a real window belonging to this process.
+pub fn receiver_hwnd() -> Option<HWND> {
+    RECEIVER_WINDOW
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|window| window.hwnd()))
+}
+
+/// Releases the session mutex and receiver window before handing off to an elevated copy or
+/// showing a blocking pre-startup prompt, so the next process can claim the session immediately.
+pub fn release() {
+    READY.store(false, Ordering::Release);
+    if let Ok(mut guard) = RECEIVER_WINDOW.lock() {
+        if let Some(window) = guard.take() {
+            window.close();
+        }
+    }
+    if let Ok(mut guard) = SESSION_MUTEX.lock() {
+        if let Some(raw) = guard.take() {
+            // SAFETY: closing the mutex handle created in `take_mutex`.
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as *mut _));
+            }
+        }
     }
 }
 
@@ -195,10 +232,14 @@ pub fn ready(app: &tauri::AppHandle) {
     READY.store(true, Ordering::Release);
 }
 
-/// Snippy is exiting: later launches are answered with `STARTING`, so they wait for the session to
-/// be free instead of being handed to a copy that is going away.
+/// Snippy is exiting: stop accepting launches and tear down the hidden receiver window.
 pub fn closing() {
     READY.store(false, Ordering::Release);
+    if let Ok(mut guard) = RECEIVER_WINDOW.lock() {
+        if let Some(window) = guard.take() {
+            window.close();
+        }
+    }
 }
 
 /// The receiver runs on its own thread with its own message loop, so it answers (with `STARTING`)
@@ -217,10 +258,17 @@ fn start_receiver() {
             let _ = unsafe { ChangeWindowMessageFilterEx(window, WM_COPYDATA, MSGFLT_ALLOW, None) };
             crate::display_watch::register(window);
         },
-        crate::display_watch::unregister,
+        |_window| {},
     );
-    if let Err(error) = started {
-        crate::trace::step(&format!("single instance: no receiver window ({error})"));
+    match started {
+        Ok(window) => {
+            if let Ok(mut guard) = RECEIVER_WINDOW.lock() {
+                *guard = Some(window);
+            }
+        }
+        Err(error) => {
+            crate::trace::step(&format!("single instance: no receiver window ({error})"));
+        }
     }
 }
 
@@ -230,10 +278,31 @@ unsafe extern "system" fn receive(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message != WM_COPYDATA {
-        // SAFETY: these are the arguments of a message delivered to the receiver window.
-        crate::display_watch::handle(message, wparam, lparam);
-        return DefWindowProcW(window, message, wparam, lparam);
+    match message {
+        WM_CLOSE => {
+            // Ignore unsolicited WM_CLOSE from external tools so the receiver cannot be destroyed
+            // while Snippy still owns the session mutex.
+            return LRESULT(0);
+        }
+        m if m == crate::hidden_window::WM_SHUTDOWN => {
+            let _ = DestroyWindow(window);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            // Unregister while `window` is still valid, then exit the thread's message loop.
+            crate::display_watch::unregister(window);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        WM_COPYDATA => {}
+        _ => {
+            // SAFETY: these are the arguments of a message delivered to the receiver window.
+            crate::display_watch::handle(message, wparam, lparam);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+    }
+    if lparam.0 == 0 {
+        return LRESULT(0);
     }
     let data = &*(lparam.0 as *const COPYDATASTRUCT);
     if data.dwData != PAYLOAD_TAG {
@@ -242,12 +311,21 @@ unsafe extern "system" fn receive(
     let (Some(app), true) = (APP.get(), READY.load(Ordering::Acquire)) else {
         return LRESULT(STARTING);
     };
-    // Copy the payload now: it is only valid during this call.
+    let byte_len = data.cbData as usize;
+    if byte_len > MAX_PAYLOAD_BYTES {
+        return LRESULT(0);
+    }
+    // Copy the payload now: it is only valid during this call. Decode from raw bytes so an
+    // unaligned `lpData` from another process never causes UB.
     let mut args = vec![String::from("snippy.exe")];
-    if data.cbData > 0 && !data.lpData.is_null() {
-        let units = std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
+    if byte_len > 0 && !data.lpData.is_null() {
+        let bytes = std::slice::from_raw_parts(data.lpData.cast::<u8>(), byte_len);
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+            .collect();
         args.extend(
-            String::from_utf16_lossy(units)
+            String::from_utf16_lossy(&units)
                 .split('\0')
                 .filter(|arg| !arg.is_empty())
                 .map(str::to_owned),
@@ -469,7 +547,11 @@ pub fn others() -> Result<Vec<OtherProcess>, String> {
         let mut found = Vec::new();
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
-            let length = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let length = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase();
             if name == own_name && entry.th32ProcessID != own_pid {
                 let pid = entry.th32ProcessID;
@@ -507,7 +589,9 @@ fn age_of(process: HANDLE) -> Option<Duration> {
         .as_nanos() as u64
         / 100
         + 116_444_736_000_000_000;
-    Some(Duration::from_nanos(now.saturating_sub(created) * 100))
+    Some(Duration::from_nanos(
+        now.saturating_sub(created).saturating_mul(100),
+    ))
 }
 
 #[cfg(test)]
@@ -542,7 +626,11 @@ mod tests {
             let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
             let mut found = None;
             while more {
-                let length = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+                let length = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
                 if String::from_utf16_lossy(&entry.szExeFile[..length]).eq_ignore_ascii_case(name) {
                     found = Some(entry.th32ProcessID);
                     break;

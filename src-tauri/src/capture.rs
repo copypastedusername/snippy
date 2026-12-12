@@ -74,13 +74,13 @@ pub fn request_start(
     let delay = delay
         .unwrap_or(configured.delay_seconds)
         .min(MAX_DELAY_SECONDS);
+    let generation = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    CURRENT.store(generation, Ordering::Release);
     if let Err(error) = app.emit("capture-started", mode.as_str()) {
         state.capturing.store(false, Ordering::Release);
         return Err(format!("Failed to emit capture-started: {error}"));
     }
 
-    let generation = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    CURRENT.store(generation, Ordering::Release);
     let worker_app = app.clone();
     std::thread::Builder::new()
         .name("snippy-capture".to_owned())
@@ -117,7 +117,14 @@ fn run_capture(
         std::thread::sleep(HIDE_SETTLE);
     }
     if delay != 0 {
-        std::thread::sleep(Duration::from_secs(delay));
+        let deadline = Instant::now() + Duration::from_secs(delay);
+        while Instant::now() < deadline {
+            if !is_current(generation) {
+                return Ok(()); // Cancelled during the delay.
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(WAIT_STEP));
+        }
     }
     if !is_current(generation) {
         return Ok(()); // Cancelled during the delay.
@@ -140,7 +147,7 @@ fn run_capture(
         if !is_current(generation) {
             return Ok(());
         }
-        return complete(app, image).map(|_| ());
+        return complete(app, generation, image).map(|_| ());
     }
 
     let origin = frame.origin;
@@ -166,7 +173,14 @@ fn run_capture(
 
     // The page reports a painted frame with `overlay_ready`. If it has not by now, revealing the
     // window would show a blank or previous frame: give the snip up and say why instead.
-    std::thread::sleep(OVERLAY_READY_TIMEOUT);
+    let ready_deadline = Instant::now() + OVERLAY_READY_TIMEOUT;
+    while Instant::now() < ready_deadline {
+        if current_session_id(app) != Some(id) || overlay::overlay_visible(app) {
+            return Ok(());
+        }
+        let remaining = ready_deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(WAIT_STEP));
+    }
     if current_session_id(app) == Some(id) && !overlay::overlay_visible(app) {
         return Err("The selection overlay did not draw the screen in time".to_owned());
     }
@@ -272,9 +286,14 @@ fn reset(app: &tauri::AppHandle) {
     state.capturing.store(false, Ordering::Release);
 }
 
-/// Called by the overlay once it has painted the frame for the current session.
-pub fn overlay_ready(app: &tauri::AppHandle) -> Result<(), String> {
-    if current_session_id(app).is_some() {
+/// Called by the overlay once it has painted the frame for `session_id`.
+pub fn overlay_ready(app: &tauri::AppHandle, session_id: Option<u64>) -> Result<(), String> {
+    let matches = match (current_session_id(app), session_id) {
+        (Some(current), Some(reported)) => current == reported,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if matches {
         overlay::reveal_overlay(app)
     } else {
         Ok(())
@@ -335,6 +354,18 @@ fn announce(app: &tauri::AppHandle, announcement: Announcement<'_>) {
     }
 }
 
+const STALE_SNIP: &str = "This snip is no longer current";
+
+/// Atomically claims the open session only if its id matches `session_id`.
+fn take_session(app: &tauri::AppHandle, session_id: u64) -> Result<Option<CaptureSession>, String> {
+    let state = app.state::<AppState>();
+    let mut current = crate::lock(&state.session, "capture session")?;
+    if current.as_ref().map(|session| session.id) != Some(session_id) {
+        return Ok(None);
+    }
+    Ok(current.take())
+}
+
 /// Finishes the open session with the region chosen by `select`. The overlay is hidden before the
 /// slow encode/save so the desktop is usable again immediately.
 pub async fn finish_with<F>(
@@ -345,36 +376,33 @@ pub async fn finish_with<F>(
 where
     F: FnOnce(&CaptureSession) -> Result<RgbaImage, String> + Send + 'static,
 {
-    // A request from an overlay that belongs to an earlier snip must not touch the current one
-    // (hiding its overlay, or saving its frame with the old selection).
-    if current_session_id(&app) != Some(session_id) {
-        return Err("This snip is no longer current".to_owned());
-    }
+    // Atomically take the session before hiding the overlay so a stale or duplicate request
+    // cannot touch or fail a newer snip.
+    let Some(session) = take_session(&app, session_id)? else {
+        return Err(STALE_SNIP.to_owned());
+    };
     if let Err(error) = overlay::hide_overlay(&app) {
-        fail(&app, error.clone());
+        if is_current(session_id) {
+            fail(&app, error.clone());
+        }
         return Err(error);
     }
     let worker_app = app.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let session = {
-            let state = worker_app.state::<AppState>();
-            let mut current = crate::lock(&state.session, "capture session")?;
-            if current.as_ref().map(|session| session.id) != Some(session_id) {
-                return Err("This snip is no longer current".to_owned());
-            }
-            current
-                .take()
-                .ok_or_else(|| "No captured frame is available".to_owned())?
-        };
         let image = select(&session)?;
         drop(session);
-        complete(&worker_app, image)
+        if !is_current(session_id) {
+            return Err(STALE_SNIP.to_owned());
+        }
+        complete(&worker_app, session_id, image)
     })
     .await
     .unwrap_or_else(|error| Err(format!("Capture worker failed: {error}")));
 
     if let Err(error) = &outcome {
-        fail(&app, error.clone());
+        if is_current(session_id) {
+            fail(&app, error.clone());
+        }
     }
     outcome
 }
@@ -400,27 +428,21 @@ pub async fn finish_text<F>(
 where
     F: FnOnce(&CaptureSession) -> Result<CopiedText, String> + Send + 'static,
 {
-    if current_session_id(&app) != Some(session_id) {
-        return Err("This snip is no longer current".to_owned());
-    }
+    let Some(session) = take_session(&app, session_id)? else {
+        return Err(STALE_SNIP.to_owned());
+    };
     if let Err(error) = overlay::hide_overlay(&app) {
-        fail(&app, error.clone());
+        if is_current(session_id) {
+            fail(&app, error.clone());
+        }
         return Err(error);
     }
-    let worker_app = app.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let session = {
-            let state = worker_app.state::<AppState>();
-            let mut current = crate::lock(&state.session, "capture session")?;
-            if current.as_ref().map(|session| session.id) != Some(session_id) {
-                return Err("This snip is no longer current".to_owned());
-            }
-            current
-                .take()
-                .ok_or_else(|| "No captured frame is available".to_owned())?
-        };
         let copied = produce(&session)?;
         drop(session);
+        if !is_current(session_id) {
+            return Err(STALE_SNIP.to_owned());
+        }
         crate::clipboard::copy_text_to_clipboard(&copied.text)?;
         Ok(copied)
     })
@@ -429,6 +451,9 @@ where
 
     match &outcome {
         Ok(copied) => {
+            if !is_current(session_id) {
+                return Err(STALE_SNIP.to_owned());
+            }
             reset(&app);
             if let Err(error) = app.emit("text-copied", copied) {
                 log::warn!("Could not report the copied text: {error}");
@@ -443,7 +468,11 @@ where
                 }
             }
         }
-        Err(error) => fail(&app, error.clone()),
+        Err(error) => {
+            if is_current(session_id) {
+                fail(&app, error.clone());
+            }
+        }
     }
     outcome
 }
@@ -482,14 +511,20 @@ fn saved_path_reported(save_error: &Option<String>, auto_save: bool) -> bool {
     auto_save && save_error.is_none()
 }
 
-fn complete(app: &tauri::AppHandle, image: RgbaImage) -> Result<CaptureResult, String> {
+fn complete(
+    app: &tauri::AppHandle,
+    session_id: u64,
+    image: RgbaImage,
+) -> Result<CaptureResult, String> {
     let config = app.state::<AppState>().config()?;
     // The shutter sounds when the area is chosen, before the slower encode and save.
     crate::sound::play(config.capture.sound);
     let result = deliver(app, &image, &config)?;
-    app.state::<AppState>()
-        .capturing
-        .store(false, Ordering::Release);
+    if is_current(session_id) {
+        app.state::<AppState>()
+            .capturing
+            .store(false, Ordering::Release);
+    }
     *crate::lock(&app.state::<AppState>().last_capture, "last capture")? =
         Some(std::sync::Arc::new(image));
     app.emit("capture-finished", &result)
@@ -507,10 +542,23 @@ fn deliver(
 ) -> Result<CaptureResult, String> {
     let output = &config.output;
     let thumbnail = imageops::thumbnail_data_url(image);
+    // When both auto-save (as PNG) and clipboard are enabled, encode PNG once and share the bytes.
+    let shared_png = if output.auto_save
+        && output.copy_to_clipboard
+        && output.format == crate::config::Format::Png
+    {
+        imageops::encode_png(image).ok()
+    } else {
+        None
+    };
     // Each destination is tried on its own: a full disk or a lost network folder must not cost the
     // snip that the clipboard can still take (and the editor can still save, see `last_capture`).
     let (saved_path, save_error) = if output.auto_save {
-        match storage::save(image, output) {
+        let saved = match &shared_png {
+            Some(bytes) => storage::save_bytes(bytes, output),
+            None => storage::save(image, output),
+        };
+        match saved {
             Ok(path) => (Some(path), None),
             Err(error) => {
                 log::warn!("Capture not saved: {error}");
@@ -521,7 +569,7 @@ fn deliver(
         (None, None)
     };
     let (copied, copy_error) = if output.copy_to_clipboard {
-        match clipboard::copy_image_to_clipboard(image) {
+        match clipboard::copy_image_with_png(image, shared_png.as_deref()) {
             Ok(()) => (true, None),
             Err(error) => {
                 log::warn!("Capture not copied: {error}");

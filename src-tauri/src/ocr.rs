@@ -6,12 +6,14 @@
 
 use image::RgbaImage;
 use serde::Serialize;
+use std::marker::PhantomData;
 use windows::core::HSTRING;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OcrLanguage {
@@ -43,11 +45,47 @@ pub struct OcrText {
     pub lines: Vec<OcrLine>,
 }
 
-/// WinRT needs the calling thread in an apartment; workers start without one. Joining the
-/// multithreaded apartment is idempotent, and a thread already in another apartment is fine too.
-fn ensure_winrt() {
-    // SAFETY: RoInitialize has no preconditions; its "already initialised" results are harmless.
-    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+/// Joins the calling thread to WinRT's multithreaded apartment for the duration of the call,
+/// releasing it on drop so pooled `spawn_blocking` worker threads are never left poisoned as MTA.
+struct WinRtGuard {
+    uninitialize: bool,
+    _same_thread: PhantomData<*const ()>,
+}
+
+impl WinRtGuard {
+    fn enter() -> Self {
+        // Keep the process-wide MTA alive so WinRT async threadpool callbacks in
+        // Windows.Media.Ocr never crash when a worker thread calls `RoUninitialize()`.
+        static MTA_ANCHOR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        MTA_ANCHOR.get_or_init(|| {
+            // SAFETY: intentionally held for the process lifetime per Microsoft's MTA guidance.
+            let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+        });
+        // SAFETY: paired with RoUninitialize on Drop whenever S_OK or S_FALSE is returned.
+        let result = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        Self {
+            uninitialize: result
+                .map(|()| true)
+                .or_else(|e| {
+                    if e.code() == RPC_E_CHANGED_MODE {
+                        Ok(false)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .unwrap_or(false),
+            _same_thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for WinRtGuard {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: matches RoInitialize on this thread.
+            unsafe { RoUninitialize() };
+        }
+    }
 }
 
 fn error(context: &str, error: windows::core::Error) -> String {
@@ -56,7 +94,7 @@ fn error(context: &str, error: windows::core::Error) -> String {
 
 /// Languages Windows can read on this PC, in the order Windows lists them.
 pub fn languages() -> Result<Vec<OcrLanguage>, String> {
-    ensure_winrt();
+    let _winrt = WinRtGuard::enter();
     let available = OcrEngine::AvailableRecognizerLanguages()
         .map_err(|e| error("Windows text recognition is unavailable", e))?;
     let mut languages = Vec::new();
@@ -121,19 +159,39 @@ fn preferred_auto_language(installed: &[String]) -> Option<&str> {
 /// `None` picks automatically: with English and a non-Latin language (Russian, Greek, ...) both
 /// installed, both engines read the image and each line comes from the one that suits its script.
 pub fn recognize(image: &RgbaImage, language: Option<&str>) -> Result<OcrText, String> {
-    ensure_winrt();
-    if language.filter(|tag| !tag.is_empty()).is_none() {
+    if image.width() == 0 || image.height() == 0 {
+        return Ok(OcrText {
+            language: language.unwrap_or_default().to_owned(),
+            angle: None,
+            lines: Vec::new(),
+        });
+    }
+    let _winrt = WinRtGuard::enter();
+    // Every WinRT object (`OcrEngine`, `PreparedBitmaps`) must live in locals declared after
+    // `_winrt` so they drop before `RoUninitialize()` runs (never as temporaries in the tail expr).
+    let result = if language.filter(|tag| !tag.is_empty()).is_none() {
         let installed: Vec<String> = languages()?
             .into_iter()
             .map(|language| language.tag)
             .collect();
         if let Some((english, other)) = script_pair(&installed) {
-            let latin = read(&engine(Some(english))?, image)?;
-            let native = read(&engine(Some(other))?, image)?;
-            return Ok(merge_by_script(latin, native));
+            let prepared = PreparedBitmaps::new(image)?;
+            let english_engine = engine(Some(english))?;
+            let other_engine = engine(Some(other))?;
+            let latin = prepared.read(&english_engine)?;
+            let native = prepared.read(&other_engine)?;
+            merge_by_script(latin, native)
+        } else {
+            let prepared = PreparedBitmaps::new(image)?;
+            let chosen = engine(language)?;
+            prepared.read(&chosen)?
         }
-    }
-    read(&engine(language)?, image)
+    } else {
+        let prepared = PreparedBitmaps::new(image)?;
+        let chosen = engine(language)?;
+        prepared.read(&chosen)?
+    };
+    Ok(result)
 }
 
 /// English plus an installed language written in another script, when both exist. The English
@@ -179,10 +237,16 @@ fn is_non_latin_letter(character: char) -> bool {
 /// Russian engine reads capitals made only of these, such as `MAX COMBO`, as `мах сомво`.
 const LOOK_ALIKES: &str = "авекмнорстухαβεζηικμνορτυχ";
 
-/// The other engine's reading wins a line only when that line really is in its script: at least
-/// four such letters, most of the line's letters, and some letters Latin does not have. Short or
-/// mostly Latin lines keep the English reading, so a Latin caption read as Cyrillic look-alikes
-/// (`TIME)` as `тик)`, `MAX COMBO` as `мах сомво`) is not taken.
+/// Cyrillic and Greek characters: scripts with Latin capital look-alikes.
+fn is_look_alike_script(character: char) -> bool {
+    matches!(character, '\u{0370}'..='\u{052F}' | '\u{1F00}'..='\u{1FFF}' | '\u{2DE0}'..='\u{2DFF}' | '\u{A640}'..='\u{A69F}')
+}
+
+/// The other engine's reading wins a line only when that line really is in its script:
+/// - For Cyrillic/Greek (which have Latin capital look-alikes such as `MAX COMBO` -> `мах сомво`),
+///   require at least four non-Latin letters, mostly non-Latin, and at least two non-look-alike letters.
+/// - For scripts without Latin look-alikes (CJK, Kana, Hangul, Arabic, Hebrew, Thai, Devanagari),
+///   even 1-3 character UI labels (e.g. "保存", "閉じる") are accepted.
 fn line_is_non_latin(text: &str) -> bool {
     const MIN_LETTERS: usize = 4;
     const MIN_DISTINCT: usize = 2;
@@ -194,6 +258,13 @@ fn line_is_non_latin(text: &str) -> bool {
         .chars()
         .filter(|&character| is_non_latin_letter(character))
         .collect();
+    if foreign.is_empty() || foreign.len() * 5 < letters * 3 {
+        return false;
+    }
+    let has_non_look_alike_script = foreign.iter().any(|&c| !is_look_alike_script(c));
+    if has_non_look_alike_script {
+        return true;
+    }
     let distinct = foreign
         .iter()
         .filter(|character| {
@@ -202,10 +273,7 @@ fn line_is_non_latin(text: &str) -> bool {
                 .all(|lower| LOOK_ALIKES.contains(lower))
         })
         .count();
-    foreign.len() >= MIN_LETTERS
-        && foreign.len() * 5 >= letters * 3
-        && distinct >= MIN_DISTINCT
-        && distinct * 5 >= foreign.len()
+    foreign.len() >= MIN_LETTERS && distinct >= MIN_DISTINCT && distinct * 5 >= foreign.len()
 }
 
 type Bounds = (f64, f64, f64, f64);
@@ -234,43 +302,61 @@ fn overlap(first: Bounds, second: Bounds) -> f64 {
     }
 }
 
+/// Fraction of `inner` covered by `outer`.
+fn coverage(inner: Bounds, outer: Bounds) -> f64 {
+    let width = (inner.2.min(outer.2) - inner.0.max(outer.0)).max(0.0);
+    let height = (inner.3.min(outer.3) - inner.1.max(outer.1)).max(0.0);
+    let area = (inner.2 - inner.0) * (inner.3 - inner.1);
+    if area <= 0.0 {
+        0.0
+    } else {
+        (width * height) / area
+    }
+}
+
 /// Lines from the English reading, each replaced by the other engine's reading of the same place
 /// when that is in the other script; other-script lines the English engine missed are added.
+/// Any Latin fragment substantially covered by a foreign line is dropped so split lines never
+/// duplicate text.
 fn merge_by_script(latin: OcrText, native: OcrText) -> OcrText {
     const SAME_LINE: f64 = 0.3;
-    let foreign: Vec<&OcrLine> = native
+    const COVERED: f64 = 0.5;
+    let foreign: Vec<(&OcrLine, Option<Bounds>)> = native
         .lines
         .iter()
         .filter(|line| line_is_non_latin(&line.text))
+        .map(|line| (line, line_box(line)))
         .collect();
     let mut used = vec![false; foreign.len()];
     let mut lines = Vec::new();
     for line in latin.lines {
-        let replacement = line_box(&line).and_then(|place| {
-            foreign
+        if let Some(place) = line_box(&line) {
+            let best = foreign
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| !used[*index])
-                .filter_map(|(index, candidate)| {
-                    let score = overlap(place, line_box(candidate)?);
-                    (score >= SAME_LINE).then_some((index, score))
+                .filter_map(|(index, (_, bounds))| {
+                    let bounds = (*bounds)?;
+                    let iou = overlap(place, bounds);
+                    let cov = coverage(place, bounds).max(coverage(bounds, place));
+                    (iou >= SAME_LINE || cov >= COVERED).then_some((index, iou.max(cov)))
                 })
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-        });
-        match replacement {
-            Some((index, _)) => {
-                used[index] = true;
-                lines.push(foreign[index].clone());
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((index, _)) = best {
+                if !used[index] {
+                    used[index] = true;
+                    lines.push(foreign[index].0.clone());
+                }
+                continue;
             }
-            None => lines.push(line),
         }
+        lines.push(line);
     }
     lines.extend(
         foreign
             .iter()
             .zip(&used)
             .filter(|(_, taken)| !**taken)
-            .map(|(line, _)| (*line).clone()),
+            .map(|((line, _), _)| (*line).clone()),
     );
     // Reading order: top to bottom, then left to right.
     let key = |line: &OcrLine| line_box(line).map_or((0.0, 0.0), |b| (b.1, b.0));
@@ -297,34 +383,77 @@ const ENLARGE: u32 = 3;
 /// text that large is read well at its own size.
 const MAX_ENLARGED_PIXELS: u64 = 24_000_000;
 
-/// Reads `image`, then reads it again enlarged and keeps a line's enlarged reading only where it
-/// holds the normal one and more. Lines only the enlarged reading finds are not added: in tests
-/// they were mostly noise read into tiny icons and timers.
-fn read(engine: &OcrEngine, image: &RgbaImage) -> Result<OcrText, String> {
-    let normal = read_once(engine, image)?;
-    let limit = OcrEngine::MaxImageDimension().unwrap_or(10_000).max(1);
-    if !worth_enlarging(image.width(), image.height(), limit) {
-        return Ok(normal);
+struct PreparedBitmap {
+    bitmap: SoftwareBitmap,
+    scale_x: f64,
+    scale_y: f64,
+}
+
+impl Drop for PreparedBitmap {
+    fn drop(&mut self) {
+        let _ = self.bitmap.Close();
     }
-    let enlarged = image::imageops::resize(
-        image,
-        image.width() * ENLARGE,
-        image.height() * ENLARGE,
-        image::imageops::FilterType::CatmullRom,
-    );
-    let mut large = read_once(engine, &enlarged)?;
-    let factor = f64::from(ENLARGE);
-    for word in large
-        .lines
-        .iter_mut()
-        .flat_map(|line| line.words.iter_mut())
-    {
-        word.x /= factor;
-        word.y /= factor;
-        word.width /= factor;
-        word.height /= factor;
+}
+
+/// Normal and optional 3× enlarged `SoftwareBitmap` prepared once and reused across engines
+/// (avoiding duplicate CatmullRom resizes and ~100 MB allocations in dual-script mode).
+struct PreparedBitmaps {
+    normal: PreparedBitmap,
+    enlarged: Option<PreparedBitmap>,
+}
+
+impl PreparedBitmaps {
+    fn new(image: &RgbaImage) -> Result<Self, String> {
+        let limit = OcrEngine::MaxImageDimension().unwrap_or(10_000).max(1);
+        let normal = prepare_bitmap(image, limit)?;
+        let enlarged = if worth_enlarging(image.width(), image.height(), limit) {
+            let resized = image::imageops::resize(
+                image,
+                image.width() * ENLARGE,
+                image.height() * ENLARGE,
+                image::imageops::FilterType::CatmullRom,
+            );
+            let mut prepared = prepare_bitmap(&resized, limit)?;
+            prepared.scale_x *= f64::from(ENLARGE);
+            prepared.scale_y *= f64::from(ENLARGE);
+            Some(prepared)
+        } else {
+            None
+        };
+        Ok(Self { normal, enlarged })
     }
-    Ok(prefer_fuller_lines(normal, &large))
+
+    fn read(&self, engine: &OcrEngine) -> Result<OcrText, String> {
+        let normal = read_bitmap(engine, &self.normal)?;
+        let Some(enlarged) = &self.enlarged else {
+            return Ok(normal);
+        };
+        let large = read_bitmap(engine, enlarged)?;
+        Ok(prefer_fuller_lines(normal, &large))
+    }
+}
+
+fn prepare_bitmap(image: &RgbaImage, limit: u32) -> Result<PreparedBitmap, String> {
+    let (fitted, scale_x, scale_y) = fit_within_axes(image, limit);
+    let writer = DataWriter::new().map_err(|e| error("Could not prepare the image", e))?;
+    writer
+        .WriteBytes(fitted.as_raw())
+        .map_err(|e| error("Could not prepare the image", e))?;
+    let buffer = writer
+        .DetachBuffer()
+        .map_err(|e| error("Could not prepare the image", e))?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Rgba8,
+        fitted.width() as i32,
+        fitted.height() as i32,
+    )
+    .map_err(|e| error("Could not prepare the image", e))?;
+    Ok(PreparedBitmap {
+        bitmap,
+        scale_x,
+        scale_y,
+    })
 }
 
 fn worth_enlarging(width: u32, height: u32, limit: u32) -> bool {
@@ -346,6 +475,7 @@ fn comparable(text: &str) -> String {
 /// the normal reading and adds to it.
 fn prefer_fuller_lines(normal: OcrText, large: &OcrText) -> OcrText {
     const SAME_LINE: f64 = 0.3;
+    const CONTAINED: f64 = 0.5;
     let lines = normal
         .lines
         .into_iter()
@@ -353,6 +483,9 @@ fn prefer_fuller_lines(normal: OcrText, large: &OcrText) -> OcrText {
             let (Some(place), wanted) = (line_box(&line), comparable(&line.text)) else {
                 return line;
             };
+            if wanted.is_empty() {
+                return line;
+            }
             large
                 .lines
                 .iter()
@@ -361,8 +494,10 @@ fn prefer_fuller_lines(normal: OcrText, large: &OcrText) -> OcrText {
                     text.len() > wanted.len() && text.contains(&wanted)
                 })
                 .filter_map(|candidate| {
-                    let score = overlap(place, line_box(candidate)?);
-                    (score >= SAME_LINE).then_some((candidate, score))
+                    let candidate_box = line_box(candidate)?;
+                    let iou = overlap(place, candidate_box);
+                    let cov = coverage(place, candidate_box);
+                    (iou >= SAME_LINE || cov >= CONTAINED).then_some((candidate, iou.max(cov)))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map_or(line, |(candidate, _)| candidate.clone())
@@ -371,27 +506,9 @@ fn prefer_fuller_lines(normal: OcrText, large: &OcrText) -> OcrText {
     OcrText { lines, ..normal }
 }
 
-fn read_once(engine: &OcrEngine, image: &RgbaImage) -> Result<OcrText, String> {
-    let limit = OcrEngine::MaxImageDimension().unwrap_or(10_000).max(1);
-    let (image, scale) = fit_within(image, limit);
-
-    let writer = DataWriter::new().map_err(|e| error("Could not prepare the image", e))?;
-    writer
-        .WriteBytes(image.as_raw())
-        .map_err(|e| error("Could not prepare the image", e))?;
-    let buffer = writer
-        .DetachBuffer()
-        .map_err(|e| error("Could not prepare the image", e))?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-        &buffer,
-        BitmapPixelFormat::Rgba8,
-        image.width() as i32,
-        image.height() as i32,
-    )
-    .map_err(|e| error("Could not prepare the image", e))?;
-
+fn read_bitmap(engine: &OcrEngine, prepared: &PreparedBitmap) -> Result<OcrText, String> {
     let result = engine
-        .RecognizeAsync(&bitmap)
+        .RecognizeAsync(&prepared.bitmap)
         .and_then(|operation| operation.get())
         .map_err(|e| error("Text recognition failed", e))?;
 
@@ -410,10 +527,10 @@ fn read_once(engine: &OcrEngine, image: &RgbaImage) -> Result<OcrText, String> {
                 .map_err(|e| error("Text recognition failed", e))?;
             words.push(OcrWord {
                 text: word.Text().map(|text| text.to_string()).unwrap_or_default(),
-                x: f64::from(rect.X) / scale,
-                y: f64::from(rect.Y) / scale,
-                width: f64::from(rect.Width) / scale,
-                height: f64::from(rect.Height) / scale,
+                x: f64::from(rect.X) / prepared.scale_x,
+                y: f64::from(rect.Y) / prepared.scale_y,
+                width: f64::from(rect.Width) / prepared.scale_x,
+                height: f64::from(rect.Height) / prepared.scale_y,
             });
         }
         lines.push(OcrLine {
@@ -432,18 +549,26 @@ fn read_once(engine: &OcrEngine, image: &RgbaImage) -> Result<OcrText, String> {
     })
 }
 
-/// Shrinks images larger than the engine accepts; returns the image and the scale applied.
-fn fit_within(image: &RgbaImage, limit: u32) -> (std::borrow::Cow<'_, RgbaImage>, f64) {
+/// Shrinks images larger than the engine accepts; returns the image and the exact per-axis scales.
+fn fit_within_axes(image: &RgbaImage, limit: u32) -> (std::borrow::Cow<'_, RgbaImage>, f64, f64) {
     let longest = image.width().max(image.height());
     if longest <= limit {
-        return (std::borrow::Cow::Borrowed(image), 1.0);
+        return (std::borrow::Cow::Borrowed(image), 1.0, 1.0);
     }
     let scale = f64::from(limit) / f64::from(longest);
     let width = ((f64::from(image.width()) * scale) as u32).max(1);
     let height = ((f64::from(image.height()) * scale) as u32).max(1);
     let resized =
         image::imageops::resize(image, width, height, image::imageops::FilterType::Triangle);
-    (std::borrow::Cow::Owned(resized), scale)
+    let scale_x = f64::from(width) / f64::from(image.width());
+    let scale_y = f64::from(height) / f64::from(image.height());
+    (std::borrow::Cow::Owned(resized), scale_x, scale_y)
+}
+
+#[cfg(test)]
+fn fit_within(image: &RgbaImage, limit: u32) -> (std::borrow::Cow<'_, RgbaImage>, f64) {
+    let (fitted, scale_x, _) = fit_within_axes(image, limit);
+    (fitted, scale_x)
 }
 
 #[cfg(test)]

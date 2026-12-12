@@ -151,7 +151,7 @@ they find to the clipboard without opening the editor.
 | Show preview after capture | How long the preview stays on screen: 3, 5 or 10 seconds, or off. |
 | Use Windows notifications | Announces snips (and updates) as Windows notifications with Edit / Show in folder buttons. Windows decides how long they stay on screen. |
 | File name pattern | Date and time tokens: `%Y` year, `%m` month, `%d` day, `%H` hour, `%M` minute, `%S` second. |
-| Sound when snipping | Off by default. "Camera shutter" is built in; Click, High click, Tick and Ding are Windows' own UI sounds, re-pitched. Follows the "System sounds" volume. |
+| Sound when snipping | Off by default. Built-in 48 kHz stereo presets: Camera shutter, Tactile snap, Soft pop, Glass chime, Focus lock, and Synth pulse. |
 | Check for updates automatically | Checks 20 seconds after start, then every hour (10 minutes after a failed check), and offers a new version the same way snips are announced. A missed offer stays in the tray menu as "Update to Snippy …". |
 | Pixel zoom while snipping | Shows the magnifier next to the pointer with its position and colour. Turn it off for a plain crosshair; `C` and `T` work either way. |
 

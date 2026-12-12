@@ -30,8 +30,8 @@ use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL, L
 use windows::Win32::Foundation::{GetLastError, ERROR_NOT_ALL_ASSIGNED};
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
@@ -45,7 +45,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileDispositionInfo, FileRenameInfo, MoveFileExW, SetFileInformationByHandle,
     DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVE_FILE_FLAGS,
-    OPEN_EXISTING,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -296,22 +296,41 @@ fn enable_privileges() -> Result<(), i32> {
     }
 }
 
+/// Opens `path` without following reparse points (avoiding symlink TOCTOU).
+fn open_no_follow(path: &Path, access: u32) -> Result<HANDLE, i32> {
+    let name = wide(path);
+    // SAFETY: `name` is NUL-terminated; caller closes the returned handle.
+    unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(open_error)
+}
+
 /// The file's owner and access list as an SDDL string.
 fn read_security(path: &Path) -> Result<String, i32> {
-    let name = wide(path);
+    let file = open_no_follow(path, READ_CONTROL.0)?;
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: the name is NUL-terminated; the descriptor and the string are freed with LocalFree.
+    // SAFETY: `file` is an open handle closed below; `descriptor` and `text` are freed with LocalFree.
     unsafe {
-        let status = GetNamedSecurityInfoW(
-            PCWSTR(name.as_ptr()),
+        let status = GetSecurityInfo(
+            file,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             None,
             None,
             None,
             None,
-            &mut descriptor,
+            Some(&mut descriptor),
         );
+        let _ = CloseHandle(file);
         if status.is_err() {
             return Err(ACCESS);
         }
@@ -331,13 +350,14 @@ fn read_security(path: &Path) -> Result<String, i32> {
     }
 }
 
-/// Puts the owner and access list of `sddl` on the file.
+/// Puts the owner and access list of `sddl` on the file, using handles opened with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (never following symlinks) and falling back to a two-step
+/// update if Windows denies opening `WRITE_OWNER | WRITE_DAC` together on a TrustedInstaller file.
 fn write_security(path: &Path, sddl: &str) -> Result<(), i32> {
-    let name = wide(path);
     let text: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: both strings are NUL-terminated; the owner and access list point into `descriptor`,
-    // which lives until LocalFree after the call.
+    // SAFETY: `text` is NUL-terminated; `owner` and `dacl` point into `descriptor`,
+    // which lives until LocalFree after all SetSecurityInfo calls complete.
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(text.as_ptr()),
@@ -365,23 +385,73 @@ fn write_security(path: &Path, sddl: &str) -> Result<(), i32> {
             } else {
                 UNPROTECTED_DACL_SECURITY_INFORMATION
             };
-            let status = SetNamedSecurityInfoW(
-                PCWSTR(name.as_ptr()),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | protection,
-                owner,
-                PSID::default(),
-                Some(dacl),
-                None,
-            );
-            if status.is_ok() {
-                Ok(())
-            } else {
-                Err(ACCESS)
-            }
+            apply_security(path, owner, dacl, protection, owned_by_trusted_installer(sddl))
         };
         let _ = LocalFree(HLOCAL(descriptor.0));
         result
+    }
+}
+
+unsafe fn apply_security(
+    path: &Path,
+    owner: PSID,
+    dacl: *mut ACL,
+    protection: OBJECT_SECURITY_INFORMATION,
+    giving_back: bool,
+) -> Result<(), i32> {
+    // `SetSecurityInfo` with PROTECTED/UNPROTECTED_DACL_SECURITY_INFORMATION requires READ_CONTROL
+    // in addition to WRITE_DAC so Windows can compute/preserve inherited ACEs.
+    if let Ok(file) = open_no_follow(path, (READ_CONTROL | WRITE_OWNER | WRITE_DAC).0) {
+        let status = SetSecurityInfo(
+            file,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | protection,
+            owner,
+            PSID::default(),
+            Some(dacl),
+            None,
+        );
+        let _ = CloseHandle(file);
+        if status.is_ok() {
+            return Ok(());
+        }
+    }
+    // Two-step fallback: when taking ownership, set owner first so WRITE_DAC is granted; when
+    // giving ownership back to TrustedInstaller, set the DACL while we still hold WRITE_DAC.
+    let set_owner = || -> Result<(), i32> {
+        let file = open_no_follow(path, WRITE_OWNER.0)?;
+        let status = SetSecurityInfo(
+            file,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            owner,
+            PSID::default(),
+            None,
+            None,
+        );
+        let _ = CloseHandle(file);
+        if status.is_ok() { Ok(()) } else { Err(ACCESS) }
+    };
+    let set_dacl = || -> Result<(), i32> {
+        let file = open_no_follow(path, (READ_CONTROL | WRITE_DAC).0)?;
+        let status = SetSecurityInfo(
+            file,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | protection,
+            PSID::default(),
+            PSID::default(),
+            Some(dacl),
+            None,
+        );
+        let _ = CloseHandle(file);
+        if status.is_ok() { Ok(()) } else { Err(ACCESS) }
+    };
+    if giving_back {
+        set_dacl()?;
+        set_owner()
+    } else {
+        set_owner()?;
+        set_dacl()
     }
 }
 
@@ -500,15 +570,15 @@ fn kept_security() -> String {
         })
 }
 
-/// Puts the kept owner and access list back if a failed earlier run left `file` owned by
-/// Administrators.
-fn repair(file: &Path) -> Result<(), i32> {
+/// Puts the kept owner and access list back if a failed earlier run (or the old script) left
+/// `file` owned by Administrators.
+fn repair(file: &Path, use_default_fallback: bool) -> Result<(), i32> {
     if owned_by_trusted_installer(&read_security(file)?) {
         return Ok(());
     }
-    // Only what was kept before the change is put back; nothing kept means nothing to repair.
     match kept_record() {
         Some(kept) => write_security(file, &kept),
+        None if use_default_fallback => write_security(file, &kept_security()),
         None => Ok(()),
     }
 }
@@ -528,10 +598,12 @@ fn move_file(from: &Path, to: &Path) -> Result<(), i32> {
         Err(_) => {}
     }
     let current = read_security(from)?;
-    if owned_by_trusted_installer(&current) {
+    let original = if owned_by_trusted_installer(&current) {
         winreg::set_machine_string(KEPT_KEY, KEPT_VALUE, &current).map_err(|_| ACCESS)?;
-    }
-    let original = kept_security();
+        current
+    } else {
+        kept_security()
+    };
     write_security(from, TAKEN)?;
     match rename_new(from, to) {
         Ok(()) => write_security(to, &original),
@@ -544,8 +616,8 @@ fn move_file(from: &Path, to: &Path) -> Result<(), i32> {
 
 fn disable(paths: &Paths) -> Result<(), i32> {
     match status_of(plain_file(&paths.host), plain_file(&paths.backup)) {
-        OverlayStatus::Disabled => return repair(&paths.backup),
-        OverlayStatus::Present => repair(&paths.host)?,
+        OverlayStatus::Disabled => return repair(&paths.backup, false),
+        OverlayStatus::Present => repair(&paths.host, false)?,
         // Windows put a fresh host back: the stale copy goes, and the fresh host is turned off.
         OverlayStatus::RestoredByWindows => remove_stale(&paths.backup)?,
         OverlayStatus::Unsupported => return Err(UNSUPPORTED),
@@ -555,9 +627,9 @@ fn disable(paths: &Paths) -> Result<(), i32> {
 
 fn restore(paths: &Paths) -> Result<(), i32> {
     match status_of(plain_file(&paths.host), plain_file(&paths.backup)) {
-        OverlayStatus::Present => repair(&paths.host)?,
+        OverlayStatus::Present => repair(&paths.host, true)?,
         OverlayStatus::Disabled => {
-            repair(&paths.backup)?;
+            repair(&paths.backup, true)?;
             move_file(&paths.backup, &paths.host)?;
         }
         // Windows put a fresh host back: keep it and drop the stale copy.
@@ -568,12 +640,19 @@ fn restore(paths: &Paths) -> Result<(), i32> {
     Ok(())
 }
 
-/// Deletes the stale copy left beside a host Windows put back, without touching its security.
+/// Deletes the stale copy left beside a host Windows put back, taking ownership only if needed.
 fn remove_stale(backup: &Path) -> Result<(), i32> {
     if std::fs::remove_file(backup).is_ok() {
         return Ok(());
     }
-    delete_keeping_security(backup)
+    match delete_keeping_security(backup) {
+        Ok(()) => Ok(()),
+        Err(ACCESS) => {
+            write_security(backup, TAKEN)?;
+            std::fs::remove_file(backup).map_err(|_| CONFLICT)
+        }
+        Err(code) => Err(code),
+    }
 }
 
 #[cfg(test)]
@@ -604,7 +683,11 @@ mod tests {
         let read_back = super::read_security(&path).expect("read back");
         assert!(read_back.contains("D:P"), "{read_back}");
         super::write_security(&path, &original).expect("restored");
-        assert_eq!(super::read_security(&path).expect("read again"), original);
+        let restored = super::read_security(&path).expect("read again");
+        // SetSecurityInfo with UNPROTECTED_DACL_SECURITY_INFORMATION marks auto-inheritance (`AI`)
+        // when the parent directory propagates inherited ACEs, even if the freshly created file
+        // did not carry `AI` before.
+        assert_eq!(restored.replace("D:AI(", "D:("), original.replace("D:AI(", "D:("));
         let _ = std::fs::remove_file(&path);
     }
 

@@ -2,7 +2,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Pictures, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+    KF_FLAG_DEFAULT,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -271,18 +274,25 @@ fn default_true() -> bool {
 pub fn app_data_dir() -> Result<PathBuf, String> {
     let app_data = std::env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| known_folder(&FOLDERID_RoamingAppData))
         .ok_or_else(|| "APPDATA is not available".to_owned())?;
-    Ok(PathBuf::from(app_data).join("Snippy"))
+    Ok(app_data.join("Snippy"))
 }
 
 /// Machine-local caches (the WebView2 profile) live in `%LOCALAPPDATA%\Snippy`.
 pub fn local_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| app_data_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Snippy")
+        .or_else(|| known_folder(&FOLDERID_LocalAppData))
+    {
+        return local.join("Snippy");
+    }
+    if let Ok(roaming) = app_data_dir() {
+        return roaming;
+    }
+    std::env::temp_dir().join("Snippy")
 }
 
 pub fn config_path() -> Result<PathBuf, String> {
@@ -290,7 +300,7 @@ pub fn config_path() -> Result<PathBuf, String> {
 }
 
 pub fn default_output_directory() -> PathBuf {
-    known_pictures_directory()
+    known_folder(&FOLDERID_Pictures)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
                 .filter(|value| !value.is_empty())
@@ -300,8 +310,8 @@ pub fn default_output_directory() -> PathBuf {
         .join("Snippy")
 }
 
-fn known_pictures_directory() -> Option<PathBuf> {
-    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()? };
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    let raw = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()? };
     let path = unsafe { raw.to_string().ok().map(PathBuf::from) };
     unsafe { CoTaskMemFree(Some(raw.0.cast::<c_void>())) };
     path
@@ -333,6 +343,9 @@ impl Config {
         // unavailable right now must not be swapped for the default for good.
         if !self.output.directory.is_absolute() {
             self.output.directory = default_output_directory();
+        }
+        if crate::storage::validate_filename_pattern(&self.output.filename_pattern).is_err() {
+            self.output.filename_pattern = default_filename_pattern();
         }
     }
 }
@@ -388,8 +401,8 @@ enum Loaded {
 /// The config at `path` and, when something had to be repaired, what to tell the user. Writes the
 /// repaired config back (after copying a damaged original aside), unless that is unsafe.
 fn load_from(path: &Path) -> (Config, Option<String>) {
-    let (mut config, problem) = match read_config(path) {
-        Loaded::Missing => (Config::default(), None),
+    let (mut config, problem, missing) = match read_config(path) {
+        Loaded::Missing => (Config::default(), None, true),
         Loaded::Unread(error) => {
             note(&format!("Could not read {}: {error}", path.display()));
             // Settings changes may replace it only once it can be copied aside.
@@ -408,9 +421,10 @@ fn load_from(path: &Path) -> (Config, Option<String>) {
                      defaults."
                         .to_owned(),
                 ),
+                false,
             )
         }
-        Loaded::Parsed(config, dropped) if dropped.is_empty() => (config, None),
+        Loaded::Parsed(config, dropped) if dropped.is_empty() => (config, None, false),
         Loaded::Parsed(config, dropped) => (
             config,
             Some(format!(
@@ -418,6 +432,7 @@ fn load_from(path: &Path) -> (Config, Option<String>) {
                  defaults: {}.",
                 dropped.join(", ")
             )),
+            false,
         ),
     };
     let before = serde_json::to_value(&config).ok();
@@ -429,6 +444,11 @@ fn load_from(path: &Path) -> (Config, Option<String>) {
             "Some values in your settings file were out of range and were corrected.".to_owned()
         })
     });
+    if !missing && problem.is_none() {
+        // A clean config needs no rewrite on startup (preserving unknown keys from newer builds
+        // and avoiding unnecessary disk writes).
+        return (config, None);
+    }
     if problem.is_some() {
         protect(path);
     }
@@ -499,6 +519,15 @@ fn parse_lenient(bytes: &[u8]) -> Loaded {
             if defaults.get(&key).is_none() {
                 continue;
             }
+            let value = if section == "capture" && key == "sound" {
+                value
+                    .as_str()
+                    .and_then(crate::sound::CaptureSound::migrate_legacy)
+                    .map(|migrated| Value::String(migrated.to_owned()))
+                    .unwrap_or(value)
+            } else {
+                value
+            };
             let previous = merged[&section][&key].clone();
             merged[&section][&key] = value.clone();
             // Kept only when it reads back as the same value: an unknown mode or sound name would
@@ -612,9 +641,34 @@ fn save_to(path: &Path, config: &Config) -> Result<Option<PathBuf>, String> {
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|error| format!("Failed to serialize config: {error}"))?;
     let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("Failed to write {}: {error}", temporary.display()))?;
-    if let Err(error) = std::fs::rename(&temporary, path) {
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temporary)
+            .map_err(|error| format!("Failed to create {}: {error}", temporary.display()))?;
+        if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("Failed to write {}: {error}", temporary.display()));
+        }
+    }
+    let mut last_error = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&temporary, path) {
+            Ok(()) => {
+                last_error = None;
+                break;
+            }
+            Err(error) => {
+                let transient = matches!(error.raw_os_error(), Some(5 | 32 | 33));
+                last_error = Some(error);
+                if !transient || attempt == 3 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+            }
+        }
+    }
+    if let Some(error) = last_error {
         let _ = std::fs::remove_file(&temporary);
         return Err(format!(
             "Failed to replace config {} with {}: {error}",
@@ -797,5 +851,17 @@ mod tests {
         config.validate();
 
         assert!(config.output.copy_to_clipboard);
+    }
+
+    #[test]
+    fn legacy_sound_presets_migrate_cleanly_without_dropping() {
+        let json = br#"{"capture":{"sound":"click-high"}}"#;
+        match super::parse_lenient(json) {
+            super::Loaded::Parsed(config, dropped) => {
+                assert_eq!(config.capture.sound, crate::sound::CaptureSound::Snap);
+                assert!(dropped.is_empty(), "unexpected dropped: {dropped:?}");
+            }
+            _ => panic!("expected parsed config"),
+        }
     }
 }

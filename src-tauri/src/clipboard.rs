@@ -21,8 +21,22 @@ const LCS_SRGB: u32 = 0x7352_4742;
 const OPEN_ATTEMPTS: u32 = 10;
 
 pub fn copy_image_to_clipboard(image: &RgbaImage) -> Result<(), String> {
+    copy_image_with_png(image, None)
+}
+
+/// Copies `image` as `CF_DIBV5` and `PNG`, reusing `preencoded_png` when the caller already has it
+/// so large screenshots are not PNG-encoded twice.
+pub fn copy_image_with_png(image: &RgbaImage, preencoded_png: Option<&[u8]>) -> Result<(), String> {
     let dib = Global::with_bytes(&dib_v5(image)?)?;
-    let png = Global::with_bytes(&png(image)?)?;
+    let owned_png;
+    let png_bytes = match preencoded_png {
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            owned_png = png(image)?;
+            &owned_png
+        }
+    };
+    let png = Global::with_bytes(png_bytes)?;
     // SAFETY: registering a format name is always allowed.
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
 
@@ -62,7 +76,12 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 /// A bottom-up 32-bit `BITMAPV5HEADER` DIB with an alpha mask, as Windows' own apps write it.
 fn dib_v5(image: &RgbaImage) -> Result<Vec<u8>, String> {
     let (width, height) = image.dimensions();
-    let row = width as usize * 4;
+    if width == 0 || height == 0 {
+        return Err("Cannot copy an empty image".to_owned());
+    }
+    let row = (width as usize)
+        .checked_mul(4)
+        .ok_or("The image is too large to copy")?;
     let pixels = row
         .checked_mul(height as usize)
         .ok_or("The image is too large to copy")?;
@@ -82,35 +101,32 @@ fn dib_v5(image: &RgbaImage) -> Result<Vec<u8>, String> {
         bV5Intent: 4, // LCS_GM_IMAGES
         ..Default::default()
     };
-    let mut bytes = Vec::with_capacity(header.bV5Size as usize + pixels);
+    let header_len = header.bV5Size as usize;
+    let mut bytes = vec![0_u8; header_len + pixels];
     // SAFETY: BITMAPV5HEADER is a plain C struct; its bytes are copied as they are.
-    bytes.extend_from_slice(unsafe {
+    bytes[..header_len].copy_from_slice(unsafe {
         std::slice::from_raw_parts(
             (&header as *const BITMAPV5HEADER).cast::<u8>(),
             std::mem::size_of::<BITMAPV5HEADER>(),
         )
     });
     // Bottom-up rows, BGRA.
-    for source in image.as_raw().chunks_exact(row).rev() {
-        for pixel in source.chunks_exact(4) {
-            bytes.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    for (dest_row, source) in bytes[header_len..]
+        .chunks_exact_mut(row)
+        .zip(image.as_raw().chunks_exact(row).rev())
+    {
+        for (dst, src) in dest_row.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
         }
     }
     Ok(bytes)
 }
 
 fn png(image: &RgbaImage) -> Result<Vec<u8>, String> {
-    use image::ImageEncoder;
-    let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
-        .write_image(
-            image.as_raw(),
-            image.width(),
-            image.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|error| format!("Could not encode the PNG copy: {error}"))?;
-    Ok(bytes)
+    crate::imageops::encode_png(image)
 }
 
 /// Movable global memory holding a copy of some bytes. Freed on drop unless the clipboard took it.
@@ -118,6 +134,9 @@ struct Global(Option<HGLOBAL>);
 
 impl Global {
     fn with_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("Cannot place empty data on the clipboard".to_owned());
+        }
         // SAFETY: a fresh allocation of `bytes.len()` bytes, locked only while it is filled.
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
@@ -160,9 +179,11 @@ struct Opened;
 
 impl Opened {
     fn open() -> Result<Self, String> {
+        let owner = crate::instances::receiver_hwnd().unwrap_or_default();
         for attempt in 0..OPEN_ATTEMPTS {
-            // SAFETY: no owner window is needed to place data.
-            if unsafe { OpenClipboard(None) }.is_ok() {
+            // SAFETY: `owner` is either our live hidden window or NULL (in unit tests). Passing
+            // a real window satisfies SetClipboardData's ownership contract for RDP and managers.
+            if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Ok(Self);
             }
             std::thread::sleep(Duration::from_millis(20 * u64::from(attempt + 1)));

@@ -5,7 +5,7 @@ use crate::{capture, keyhook, AppState};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 /// The hotkeys Snippy registered, so they can be released one by one. The plugin's
 /// `unregister_all` holds its shortcut table locked while it waits for the main thread, and the
@@ -17,8 +17,10 @@ static REGISTERED: Mutex<Vec<Shortcut>> = Mutex::new(Vec::new());
 pub fn unregister(app: &tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _guard = crate::lock(&state.shortcuts, "shortcut")?;
-    keyhook::set_active(app, false)?;
-    release_all(app)
+    let hook_result = keyhook::set_active(app, false);
+    let release_result = release_all(app);
+    hook_result?;
+    release_result
 }
 
 fn release_all(app: &tauri::AppHandle) -> Result<(), String> {
@@ -26,9 +28,17 @@ fn release_all(app: &tauri::AppHandle) -> Result<(), String> {
     if registered.is_empty() {
         return Ok(());
     }
-    app.global_shortcut()
-        .unregister_multiple(registered)
-        .map_err(|error| format!("Failed to unregister global shortcuts: {error}"))
+    if let Err(error) = app
+        .global_shortcut()
+        .unregister_multiple(registered.clone())
+    {
+        REGISTERED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(registered);
+        return Err(format!("Failed to unregister global shortcuts: {error}"));
+    }
+    Ok(())
 }
 
 /// Re-registers the hotkeys from the current config. Invalid or unavailable bindings are logged
@@ -52,6 +62,7 @@ pub fn register(app: &tauri::AppHandle) {
     let behavior = &config.behavior;
 
     let mut failures = Vec::new();
+    let mut mode_bound = Vec::new();
     if behavior.windows_shortcuts_only {
         log::info!("Snippy's own hotkeys are off; only the Windows keys snip");
     } else {
@@ -62,30 +73,47 @@ pub fn register(app: &tauri::AppHandle) {
             (&hotkeys.window, CaptureMode::Window),
             (&hotkeys.fullscreen, CaptureMode::Fullscreen),
         ] {
-            if let Err(error) = bind(app, binding, Some(mode)) {
-                log::warn!("Skipping {} shortcut '{binding}': {error}", mode.as_str());
-                if !binding.trim().is_empty() {
-                    failures.push(format!("{binding} ({error})"));
+            match bind(app, binding, Some(mode)) {
+                Ok(shortcut) => mode_bound.push(shortcut),
+                Err(error) => {
+                    log::warn!("Skipping {} shortcut '{binding}': {error}", mode.as_str());
+                    if !binding.trim().is_empty() {
+                        failures.push(format!("{binding} ({error})"));
+                    }
                 }
             }
         }
     }
 
+    let win_shift_s_bound = parse(WIN_SHIFT_S)
+        .ok()
+        .is_some_and(|shortcut| mode_bound.contains(&shortcut));
+    let print_screen_bound = parse(PRINT_SCREEN)
+        .ok()
+        .is_some_and(|shortcut| mode_bound.contains(&shortcut));
+
     // Windows 10 starts its own clipping for Win+Shift+S whatever app the links open, so only a
     // keyboard hook takes it there (see keyhook.rs). Elsewhere, registering a Windows key helps
     // where Windows leaves it free; success does not prove the key reaches Snippy.
-    let hook_win_shift_s =
-        behavior.handle_screenclip && keyhook::needed(crate::screenclip::windows_build());
+    let hook_win_shift_s = !win_shift_s_bound
+        && behavior.handle_screenclip
+        && keyhook::needed(crate::screenclip::windows_build());
     if let Err(error) = keyhook::set_active(app, hook_win_shift_s) {
         log::warn!("{error}");
         failures.push(format!("Win+Shift+S ({error})"));
     }
-    let owns_win_shift_s = if hook_win_shift_s {
+    let owns_win_shift_s = if win_shift_s_bound {
+        true
+    } else if hook_win_shift_s {
         keyhook::is_active()
     } else {
         behavior.handle_screenclip && claim(app, WIN_SHIFT_S)
     };
-    let owns_print_screen = behavior.handle_print_screen && claim(app, PRINT_SCREEN);
+    let owns_print_screen = if print_screen_bound {
+        true
+    } else {
+        behavior.handle_print_screen && claim(app, PRINT_SCREEN)
+    };
     state
         .screenclip_hotkey
         .store(owns_win_shift_s, Ordering::Release);
@@ -106,7 +134,7 @@ const PRINT_SCREEN: &str = "PrintScreen";
 /// Registers a key Windows may already hold. Returns whether Snippy now owns it.
 fn claim(app: &tauri::AppHandle, binding: &str) -> bool {
     match bind(app, binding, None) {
-        Ok(()) => {
+        Ok(_) => {
             log::info!("Snippy handles {binding} directly");
             true
         }
@@ -118,7 +146,11 @@ fn claim(app: &tauri::AppHandle, binding: &str) -> bool {
 }
 
 /// Binds a hotkey. `None` snips in the default mode configured at the moment of the press.
-fn bind(app: &tauri::AppHandle, binding: &str, mode: Option<CaptureMode>) -> Result<(), String> {
+fn bind(
+    app: &tauri::AppHandle,
+    binding: &str,
+    mode: Option<CaptureMode>,
+) -> Result<Shortcut, String> {
     if binding.trim().is_empty() {
         return Err("no key is bound".to_owned());
     }
@@ -146,17 +178,19 @@ fn bind(app: &tauri::AppHandle, binding: &str, mode: Option<CaptureMode>) -> Res
             .unwrap_or_else(|p| p.into_inner())
             .push(shortcut);
     }
-    registered
+    registered.map(|()| shortcut)
 }
 
-/// Parses a binding and refuses a bare typing key: a global hook on plain `S` would swallow that
-/// letter in every application. Keys nobody types text with may stand alone.
+/// Parses a binding and refuses bare or Shift-only typing keys: a global hook on `S` or `Shift+S`
+/// would swallow typing letters in every application. Keys nobody types text with may stand alone.
 fn parse(binding: &str) -> Result<Shortcut, String> {
     let shortcut = binding
         .parse::<Shortcut>()
         .map_err(|error| error.to_string())?;
-    if shortcut.mods.is_empty() && !may_stand_alone(shortcut.key) {
-        return Err("a key without Ctrl, Shift or Alt would block typing it everywhere".to_owned());
+    if (shortcut.mods.is_empty() || shortcut.mods == Modifiers::SHIFT)
+        && !may_stand_alone(shortcut.key)
+    {
+        return Err("a key without Ctrl, Alt or Win would block typing it everywhere".to_owned());
     }
     Ok(shortcut)
 }

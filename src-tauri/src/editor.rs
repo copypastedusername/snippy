@@ -33,6 +33,12 @@ static CLOSE_APPROVED: AtomicBool = AtomicBool::new(false);
 /// The document shown when the editor began closing (0: not closing). If another picture was
 /// opened by the time the window is gone, it is kept and shown in a new window.
 static CLOSING_DOCUMENT: AtomicU64 = AtomicU64::new(0);
+/// Set while the editor window is being created on its worker thread, preventing duplicate builds.
+static CREATING: AtomicBool = AtomicBool::new(false);
+/// Set while a newly created editor window waits for `editor_ready` before becoming visible.
+static EDITOR_PENDING: AtomicBool = AtomicBool::new(false);
+/// Latest time a freshly created editor window may stay hidden waiting for its first paint.
+const EDITOR_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EditorInfo {
@@ -79,22 +85,24 @@ pub fn open(app: &tauri::AppHandle, path: Option<&Path>) -> Result<(), String> {
     }
     if editing && UNSAVED.load(Ordering::Acquire) {
         // The editor holds unsaved changes: replace them only if the user agrees.
-        let app = app.clone();
-        confirm_discard(
-            &app.clone(),
+        let callback_app = app.clone();
+        if !confirm_discard(
+            app,
             "Open this picture in the editor? The changes to the picture there are not saved.",
             "Open and discard changes",
             move |discard| {
                 let shown = if discard {
-                    replace(&app, document)
+                    replace(&callback_app, document)
                 } else {
-                    focus(&app)
+                    focus(&callback_app)
                 };
                 if let Err(error) = shown {
                     log::warn!("{error}");
                 }
             },
-        );
+        ) {
+            return focus(app);
+        }
         return Ok(());
     }
     replace(app, document)
@@ -103,6 +111,7 @@ pub fn open(app: &tauri::AppHandle, path: Option<&Path>) -> Result<(), String> {
 fn replace(app: &tauri::AppHandle, document: EditorDocument) -> Result<(), String> {
     *crate::lock(&app.state::<AppState>().editor, "editor")? = Some(document);
     UNSAVED.store(false, Ordering::Release);
+    CLOSE_APPROVED.store(false, Ordering::Release);
     show_window(app)
 }
 
@@ -116,15 +125,20 @@ fn focus(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks whether to drop the editor's unsaved changes; `then(true)` means drop them. The question
-/// is not blocking, so it is safe from any thread.
+/// Asks whether to drop the editor's unsaved changes; `then(true)` means drop them. Returns `false`
+/// if another discard question is already open.
 fn confirm_discard(
     app: &tauri::AppHandle,
     question: &str,
     discard_label: &str,
     then: impl FnOnce(bool) + Send + 'static,
-) {
-    ASKING.store(true, Ordering::Release);
+) -> bool {
+    if ASKING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
     let mut dialog = app
         .dialog()
         .message(question)
@@ -141,6 +155,20 @@ fn confirm_discard(
         ASKING.store(false, Ordering::Release);
         then(discard);
     });
+    true
+}
+
+/// Called by the editor page once its first picture has painted, so the window never opens blank.
+pub fn ready(app: &tauri::AppHandle) -> Result<(), String> {
+    EDITOR_PENDING.store(false, Ordering::Release);
+    if let Some(window) = app.get_webview_window(EDITOR) {
+        let _ = window.unminimize();
+        window
+            .show()
+            .and_then(|()| window.set_focus())
+            .map_err(|error| format!("Could not show the editor: {error}"))?;
+    }
+    Ok(())
 }
 
 /// The page's report: true while it holds changes that were not saved or copied.
@@ -167,9 +195,11 @@ pub fn close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
         "Close and discard changes",
         move |discard| {
             if discard {
-                CLOSE_APPROVED.store(true, Ordering::Release);
                 if let Some(window) = app.get_webview_window(EDITOR) {
-                    let _ = window.close();
+                    CLOSE_APPROVED.store(true, Ordering::Release);
+                    if window.close().is_err() {
+                        CLOSE_APPROVED.store(false, Ordering::Release);
+                    }
                 }
             }
         },
@@ -188,8 +218,21 @@ fn current_document(app: &tauri::AppHandle) -> Option<u64> {
 pub fn closed(app: &tauri::AppHandle) {
     UNSAVED.store(false, Ordering::Release);
     CLOSE_APPROVED.store(false, Ordering::Release);
+    EDITOR_PENDING.store(false, Ordering::Release);
     let closing = CLOSING_DOCUMENT.swap(0, Ordering::AcqRel);
-    let reopened = current_document(app).is_some_and(|current| current != closing);
+    // Hold the editor mutex across both checking the document id and clearing it so a concurrent
+    // `open()` cannot have its newly stored document wiped out.
+    let reopened = match crate::lock(&app.state::<AppState>().editor, "editor") {
+        Ok(mut editor) => {
+            if editor.as_ref().is_some_and(|doc| doc.id != closing) {
+                true
+            } else {
+                *editor = None;
+                false
+            }
+        }
+        Err(_) => false,
+    };
     if reopened {
         let app = app.clone();
         // Once this window is fully gone, so the new one can take its label.
@@ -198,10 +241,6 @@ pub fn closed(app: &tauri::AppHandle) {
                 log::warn!("{error}");
             }
         });
-        return;
-    }
-    if let Ok(mut editor) = crate::lock(&app.state::<AppState>().editor, "editor") {
-        *editor = None;
     }
 }
 
@@ -218,11 +257,19 @@ fn show_window(app: &tauri::AppHandle) -> Result<(), String> {
             .map_err(|error| format!("Could not show the editor: {error}"))?;
         return Ok(());
     }
+    if CREATING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Window is already being built; it will fetch the latest document from `AppState` on load.
+        return Ok(());
+    }
     let app = app.clone();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("snippy-editor-window".to_owned())
         .spawn(move || {
             let profile = crate::config::local_data_dir().join("webview");
+            EDITOR_PENDING.store(true, Ordering::Release);
             let built = tauri::WebviewWindowBuilder::new(
                 &app,
                 EDITOR,
@@ -237,12 +284,31 @@ fn show_window(app: &tauri::AppHandle) -> Result<(), String> {
             .background_color(crate::overlay::BACKGROUND)
             .data_directory(profile)
             .build();
-            if let Err(error) = built {
-                log::error!("Could not open the editor: {error}");
+            CREATING.store(false, Ordering::Release);
+            match built {
+                Ok(_) => {
+                    // Fallback reveal so a slow or errored WebView2 never leaves the editor hidden.
+                    std::thread::sleep(EDITOR_READY_TIMEOUT);
+                    if EDITOR_PENDING.swap(false, Ordering::AcqRel) {
+                        log::warn!("The editor page did not report ready in time; showing it anyway");
+                        if let Err(error) = ready(&app) {
+                            log::warn!("{error}");
+                        }
+                    }
+                }
+                Err(error) => {
+                    EDITOR_PENDING.store(false, Ordering::Release);
+                    log::error!("Could not open the editor: {error}");
+                }
             }
-        })
-        .map(|_| ())
-        .map_err(|error| format!("Could not open the editor: {error}"))
+        });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            CREATING.store(false, Ordering::Release);
+            Err(format!("Could not open the editor: {error}"))
+        }
+    }
 }
 
 /// The open document's id, path and image. With `expected`, a different document (another picture
@@ -316,7 +382,8 @@ pub fn export(
         .into_rgba8();
     match action {
         ExportAction::Copy => {
-            clipboard::copy_image_to_clipboard(&image)?;
+            // Reuse the PNG bytes already encoded by the editor instead of encoding a second time.
+            clipboard::copy_image_with_png(&image, Some(png))?;
             Ok(None)
         }
         ExportAction::Save => {
@@ -330,12 +397,13 @@ pub fn export(
                 .as_deref()
                 .and_then(Path::file_stem)
                 .map(|stem| edited_stem(&stem.to_string_lossy()));
-            let path = save_next_to(&image, &directory, stem.as_deref(), &config.output)?;
+            let path = save_next_to_bytes(png, &directory, stem.as_deref(), &config.output)?;
             remember(app, &path, &image, &config);
             Ok(Some(path.to_string_lossy().into_owned()))
         }
         ExportAction::SaveAs => {
             let (_, original, _) = document_image(app, document)?;
+            let config = app.state::<AppState>().config()?;
             let suggested = original.as_deref().and_then(Path::file_stem).map_or_else(
                 || "snip".to_owned(),
                 |stem| edited_stem(&stem.to_string_lossy()),
@@ -346,8 +414,15 @@ pub fn export(
                 .add_filter("PNG image", &["png"])
                 .add_filter("JPEG image", &["jpg", "jpeg"])
                 .set_file_name(format!("{suggested}.png"));
-            if let Some(folder) = original.as_deref().and_then(Path::parent) {
-                dialog = dialog.set_directory(folder);
+            if let Some(window) = app.get_webview_window(EDITOR) {
+                dialog = dialog.set_parent(&window);
+            }
+            let initial_dir = original
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(&config.output.directory);
+            if initial_dir.is_dir() {
+                dialog = dialog.set_directory(initial_dir);
             }
             let Some(target) = dialog.blocking_save_file() else {
                 return Ok(None);
@@ -356,7 +431,6 @@ pub fn export(
                 .into_path()
                 .map_err(|error| format!("Invalid file name: {error}"))?;
             let (path, format) = save_as_target(chosen.clone());
-            let config = app.state::<AppState>().config()?;
             let bytes = imageops::encode(&image, format, config.output.jpeg_quality)?;
             if path == chosen {
                 // Windows already asked before replacing this name.
@@ -365,7 +439,11 @@ pub fn export(
                 // `.png` was added to the chosen name: never replace a file nobody agreed to.
                 write_new(&path, &bytes)?;
             }
-            if path.parent() == Some(config.output.directory.as_path()) {
+            let output_dir = storage::normalize_path(&config.output.directory);
+            if path
+                .parent()
+                .is_some_and(|parent| storage::paths_match(&storage::normalize_path(parent), &output_dir))
+            {
                 remember(app, &path, &image, &config);
             }
             Ok(Some(path.to_string_lossy().into_owned()))
@@ -413,12 +491,13 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
             format!("Failed to save {}: {error}", path.display())
         }
     })?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            let _ = std::fs::remove_file(path);
-            format!("Failed to save {}: {error}", path.display())
-        })
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        // Close the handle before removing so Windows/SMB/AV never fails with ERROR_SHARING_VIOLATION.
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("Failed to save {}: {error}", path.display()));
+    }
+    Ok(())
 }
 
 /// The file Save as writes and its format. A name typed without `.png`, `.jpg` or `.jpeg` gets
@@ -456,10 +535,9 @@ fn edited_stem(original: &str) -> String {
     format!("{kept}{EDITED_SUFFIX}")
 }
 
-/// Saves `image` into `directory` named `stem` (escaped for the strftime pattern), or by the
-/// configured pattern when there is no original to name it after.
-fn save_next_to(
-    image: &RgbaImage,
+/// Writes already-encoded PNG bytes into `directory` named `stem` (escaped for strftime).
+fn save_next_to_bytes(
+    png: &[u8],
     directory: &Path,
     stem: Option<&str>,
     output: &crate::config::OutputConfig,
@@ -470,7 +548,20 @@ fn save_next_to(
     if let Some(stem) = stem {
         target.filename_pattern = stem.replace('%', "%%");
     }
-    storage::save(image, &target)
+    storage::save_bytes(png, &target)
+}
+
+/// Saves `image` into `directory` named `stem` (escaped for the strftime pattern), or by the
+/// configured pattern when there is no original to name it after.
+#[cfg(test)]
+fn save_next_to(
+    image: &RgbaImage,
+    directory: &Path,
+    stem: Option<&str>,
+    output: &crate::config::OutputConfig,
+) -> Result<PathBuf, String> {
+    let bytes = imageops::encode_png(image)?;
+    save_next_to_bytes(&bytes, directory, stem, output)
 }
 
 fn remember(

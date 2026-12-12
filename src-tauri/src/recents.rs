@@ -46,8 +46,8 @@ impl RecentCaptureCache {
             .retain(|existing| !item_has_path(existing, &path));
         self.items.push_back(item);
         sort_and_limit(&mut self.items);
-        // A capture can arrive before the first disk scan; it must not make an incomplete cache
-        // authoritative for this directory.
+        // A capture can arrive before the first disk scan (or alongside external files); rescan on
+        // the next `load` so the cache stays complete.
         self.refreshed = false;
     }
 
@@ -99,6 +99,7 @@ impl RecentCaptureCache {
 }
 
 /// Returns the cached recents for `directory`, scanning the disk with `scan` on a cache miss.
+#[cfg(test)]
 pub fn load<F>(
     cache: &Mutex<RecentCaptureCache>,
     directory: &Path,
@@ -107,19 +108,40 @@ pub fn load<F>(
 where
     F: FnOnce(&Path, usize) -> Vec<CaptureItem>,
 {
-    if let Some(items) = crate::lock(cache, "recent captures")?.snapshot(directory) {
-        return Ok(items);
-    }
+    load_reusing(cache, directory, |dir, limit, _| scan(dir, limit))
+}
+
+/// Returns the cached recents for `directory`, passing existing cached items to `scan` on a miss
+/// so unchanged files can reuse their thumbnails instead of decoding full-resolution images again.
+pub fn load_reusing<F>(
+    cache: &Mutex<RecentCaptureCache>,
+    directory: &Path,
+    scan: F,
+) -> Result<Vec<CaptureItem>, String>
+where
+    F: FnOnce(&Path, usize, &[CaptureItem]) -> Vec<CaptureItem>,
+{
+    let known = {
+        let mut guard = crate::lock(cache, "recent captures")?;
+        if let Some(items) = guard.snapshot(directory) {
+            return Ok(items);
+        }
+        let normalized = storage::normalize_path(directory);
+        if guard.directory_matches(&normalized) {
+            guard.items.iter().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    };
     // An unreachable folder (a disconnected share) is not cached as "no snips": the next request
     // looks again.
-    let readable = directory.is_dir();
-    let scanned = scan(directory, LIMIT);
-    if !readable {
-        return Ok(scanned);
+    if !directory.is_dir() {
+        return Ok(Vec::new());
     }
+    let scanned = scan(directory, LIMIT, &known);
     let mut cache = crate::lock(cache, "recent captures")?;
     cache.refresh(directory, scanned);
-    Ok(cache.snapshot(directory).unwrap_or_default())
+    Ok(cache.items.iter().cloned().collect())
 }
 
 fn normalized_item(mut item: CaptureItem) -> Option<(PathBuf, CaptureItem)> {

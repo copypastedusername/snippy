@@ -13,6 +13,7 @@ const MODE_LABELS = {
 let invokeCommand = null;
 let listenEvent = null;
 let config = null;
+let lastSavedConfig = null;
 let autostartEnabled = false;
 // False on a standard Windows account, where "Run as administrator" cannot apply.
 let administratorAccount = true;
@@ -20,6 +21,8 @@ let currentMode = 'rectangle';
 let configVersion = 0;
 let pendingWrites = 0;
 let saveQueue = Promise.resolve();
+let shortcutPauseQueue = Promise.resolve();
+let shortcutStatusSeq = 0;
 let statusTimer = null;
 let statusKind = 'loading';
 let windowsShortcutStatus = { win_shift_s_taken: false, win_shift_s_hooked: false, windows_hotkey_off: false, windows_overlay: 'unsupported', print_screen_taken: false, print_screen_by_windows: false, windows_build: null, closed_handler: null, closed_handler_is_snippy: false, links_to_set: [] };
@@ -370,8 +373,9 @@ function updateWindowsShortcuts() {
 }
 
 async function refreshWindowsShortcutStatus() {
+  const seq = ++shortcutStatusSeq;
   const status = await call('windows_shortcut_status');
-  if (status === INVOKE_FAILED || !status) return;
+  if (seq !== shortcutStatusSeq || status === INVOKE_FAILED || !status) return;
   windowsShortcutStatus = status;
   updateWindowsShortcuts();
 }
@@ -379,6 +383,7 @@ async function refreshWindowsShortcutStatus() {
 // Elevation is silent when the logon task exists, because Task Scheduler already registers it with
 // the highest available privileges; the UAC prompt is only the fallback without autostart.
 function updateElevationNote() {
+  elements.adminSwitch.disabled = !administratorAccount;
   if (!administratorAccount) {
     elements.adminNote.textContent =
       'This Windows account is not an administrator, so Snippy runs without admin rights and never asks.';
@@ -459,6 +464,7 @@ function preserveActiveEdit(incoming) {
 }
 
 function saveConfig() {
+  if (!config) return saveQueue;
   configVersion += 1;
   pendingWrites += 1;
   saveQueue = saveQueue.then(async () => {
@@ -466,9 +472,16 @@ function saveConfig() {
     const snapshot = structuredClone(config);
     const stored = await call('set_config', { config: snapshot });
     pendingWrites -= 1;
-    if (stored !== INVOKE_FAILED && sentVersion === configVersion) {
-      config = stored;
-      renderConfig(true);
+    if (stored !== INVOKE_FAILED) {
+      lastSavedConfig = stored;
+      if (sentVersion === configVersion) {
+        config = stored;
+        renderConfig(true);
+      }
+    } else if (lastSavedConfig && sentVersion === configVersion) {
+      // Revert failed mutation so subsequent unrelated setting changes do not keep re-sending it.
+      config = structuredClone(lastSavedConfig);
+      renderConfig(false);
     }
   });
   return saveQueue;
@@ -671,17 +684,19 @@ function hotkeyError(input, message = '') {
 
 function setupHotkeyRecorder(input) {
   let confirmedValue = '';
-  // Resume waits for the pause: both run on worker threads and could otherwise swap order.
-  let paused = Promise.resolve();
 
   input.addEventListener('focus', () => {
+    if (!config) return;
     confirmedValue = config.hotkeys[input.dataset.hotkey] || '';
     input.value = confirmedValue;
     hotkeyError(input);
-    paused = call('pause_shortcuts');
+    // Serialised globally across all hotkey inputs so tabbing from one field to another never
+    // lets the first field's blur resume shortcuts after the second field paused them.
+    shortcutPauseQueue = shortcutPauseQueue.then(() => call('pause_shortcuts'));
   });
 
   input.addEventListener('keydown', (event) => {
+    if (!config) return;
     // Tab and Shift+Tab keep moving focus: a hotkey field must not trap the keyboard.
     if (event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey) {
       return;
@@ -717,7 +732,12 @@ function setupHotkeyRecorder(input) {
     ];
 
     if (modifierCodes.includes(event.code)) {
-      input.value = `${parts.join('+')}+...`;
+      if (parts.length > 0) {
+        input.value = `${parts.join('+')}+...`;
+      } else {
+        input.value = confirmedValue;
+        hotkeyError(input, 'Use Ctrl, Alt or Shift with a key.');
+      }
       return;
     }
 
@@ -728,10 +748,11 @@ function setupHotkeyRecorder(input) {
       return;
     }
 
-    // Mirrors the backend rule: a bare typing key would be swallowed in every application.
-    if (parts.length === 0 && !STANDALONE_KEYS.test(keyName)) {
+    // Mirrors the backend rule: bare or Shift-only typing keys would block typing everywhere.
+    const onlyShift = parts.length === 1 && parts[0] === 'Shift';
+    if ((parts.length === 0 || onlyShift) && !STANDALONE_KEYS.test(keyName)) {
       input.value = confirmedValue;
-      hotkeyError(input, 'Add Ctrl, Shift or Alt to this key.');
+      hotkeyError(input, 'Add Ctrl or Alt to this key.');
       return;
     }
 
@@ -771,35 +792,41 @@ function setupHotkeyRecorder(input) {
     }
   });
 
-  input.addEventListener('blur', async () => {
+  input.addEventListener('blur', () => {
     if (input.value.endsWith('+...') || input.value !== confirmedValue) input.value = confirmedValue;
-    await paused;
-    await saveQueue;
-    await call('resume_shortcuts');
+    shortcutPauseQueue = shortcutPauseQueue.then(async () => {
+      await saveQueue;
+      if (!document.activeElement?.classList.contains('hotkey-input')) {
+        await call('resume_shortcuts');
+      }
+    });
   });
 }
 
 function bindConfigControls() {
   elements.adminSwitch.addEventListener('change', () => {
+    if (!config) return;
     config.behavior.run_as_admin = elements.adminSwitch.checked;
     updateElevationNote();
     void saveConfig();
   });
-  elements.closeTraySwitch.addEventListener('change', () => { config.behavior.close_to_tray = elements.closeTraySwitch.checked; void saveConfig(); });
-  elements.startMinimizedSwitch.addEventListener('change', () => { config.behavior.start_minimized = elements.startMinimizedSwitch.checked; void saveConfig(); });
-  elements.updatesSwitch.addEventListener('change', () => { config.behavior.check_updates = elements.updatesSwitch.checked; void saveConfig(); });
+  elements.closeTraySwitch.addEventListener('change', () => { if (!config) return; config.behavior.close_to_tray = elements.closeTraySwitch.checked; void saveConfig(); });
+  elements.startMinimizedSwitch.addEventListener('change', () => { if (!config) return; config.behavior.start_minimized = elements.startMinimizedSwitch.checked; void saveConfig(); });
+  elements.updatesSwitch.addEventListener('change', () => { if (!config) return; config.behavior.check_updates = elements.updatesSwitch.checked; void saveConfig(); });
   elements.checkUpdatesButton.addEventListener('click', () => { void checkForUpdates(); });
   elements.installUpdateButton.addEventListener('click', () => { void installUpdate(); });
   elements.previewSelect.addEventListener('change', () => {
+    if (!config) return;
     const choice = elements.previewSelect.value;
     config.behavior.show_flyout = choice !== 'off';
     if (choice !== 'off') config.behavior.preview_seconds = Number(choice);
     elements.windowsNotificationsSwitch.disabled = !config.behavior.show_flyout;
     void saveConfig();
   });
-  elements.windowsNotificationsSwitch.addEventListener('change', () => { config.behavior.windows_notifications = elements.windowsNotificationsSwitch.checked; void saveConfig(); });
+  elements.windowsNotificationsSwitch.addEventListener('change', () => { if (!config) return; config.behavior.windows_notifications = elements.windowsNotificationsSwitch.checked; void saveConfig(); });
   const bindWindowsShortcut = (control, field) => {
     control.addEventListener('change', () => {
+      if (!config) return;
       config.behavior[field] = control.checked;
       updateWindowsShortcuts();
       void saveConfig().then(refreshWindowsShortcutStatus);
@@ -824,44 +851,55 @@ function bindConfigControls() {
     }
   });
   elements.windowsHotkeySwitch.addEventListener('change', async () => {
-    await call('set_windows_hotkey_off', { off: elements.windowsHotkeySwitch.checked });
-    await refreshWindowsShortcutStatus();
+    elements.windowsHotkeySwitch.disabled = true;
+    try {
+      await call('set_windows_hotkey_off', { off: elements.windowsHotkeySwitch.checked });
+      await refreshWindowsShortcutStatus();
+    } finally {
+      elements.windowsHotkeySwitch.disabled = false;
+    }
   });
-  elements.cursorSwitch.addEventListener('change', () => { config.capture.include_cursor = elements.cursorSwitch.checked; void saveConfig(); });
+  elements.cursorSwitch.addEventListener('change', () => { if (!config) return; config.capture.include_cursor = elements.cursorSwitch.checked; void saveConfig(); });
   elements.soundSelect.addEventListener('change', () => {
+    if (!config) return;
     config.capture.sound = elements.soundSelect.value;
     elements.soundPreviewButton.disabled = config.capture.sound === 'off';
     if (config.capture.sound !== 'off') void call('preview_sound', { sound: config.capture.sound });
     void saveConfig();
   });
   elements.soundPreviewButton.addEventListener('click', () => { void call('preview_sound', { sound: elements.soundSelect.value }); });
-  elements.magnifierSwitch.addEventListener('change', () => { config.appearance.show_magnifier = elements.magnifierSwitch.checked; void saveConfig(); });
-  elements.autoSaveSwitch.addEventListener('change', () => { config.output.auto_save = elements.autoSaveSwitch.checked; void saveConfig(); });
-  elements.clipboardSwitch.addEventListener('change', () => { config.output.copy_to_clipboard = elements.clipboardSwitch.checked; void saveConfig(); });
+  elements.magnifierSwitch.addEventListener('change', () => { if (!config) return; config.appearance.show_magnifier = elements.magnifierSwitch.checked; void saveConfig(); });
+  elements.autoSaveSwitch.addEventListener('change', () => { if (!config) return; config.output.auto_save = elements.autoSaveSwitch.checked; void saveConfig(); });
+  elements.clipboardSwitch.addEventListener('change', () => { if (!config) return; config.output.copy_to_clipboard = elements.clipboardSwitch.checked; void saveConfig(); });
 
   elements.defaultModeSelect.addEventListener('change', () => selectMode(elements.defaultModeSelect.value));
   elements.captureDelay.addEventListener('change', () => {
+    if (!config) return;
     config.capture.delay_seconds = Number(elements.captureDelay.value);
     setControlValue(elements.settingsDelay, config.capture.delay_seconds, true);
     void saveConfig();
   });
   elements.settingsDelay.addEventListener('change', () => {
+    if (!config) return;
     config.capture.delay_seconds = Number(elements.settingsDelay.value);
     setControlValue(elements.captureDelay, config.capture.delay_seconds, true);
     void saveConfig();
   });
   elements.formatSelect.addEventListener('change', () => {
+    if (!config) return;
     config.output.format = elements.formatSelect.value;
     updateOutputDetails();
     void saveConfig();
   });
   elements.qualityRange.addEventListener('input', () => {
+    if (!config) return;
     config.output.jpeg_quality = Number(elements.qualityRange.value);
     elements.qualityValue.value = elements.qualityRange.value;
     elements.qualityValue.textContent = elements.qualityRange.value;
     debounceSave('jpeg-quality');
   });
   elements.filenamePattern.addEventListener('input', () => {
+    if (!config) return;
     config.output.filename_pattern = elements.filenamePattern.value;
     updateOutputDetails();
     debounceSave('filename-pattern');
@@ -889,8 +927,11 @@ function bindUi() {
   document.getElementById('openFolderButton').addEventListener('click', () => { void call('open_output_dir'); });
   document.getElementById('openSettingsFolderButton').addEventListener('click', () => { void call('open_output_dir'); });
   document.getElementById('recentFolderButton').addEventListener('click', () => { void call('open_output_dir'); });
-  document.getElementById('newSnipButton').addEventListener('click', () => { void call('start_snip', { mode: currentMode, delay: null }); });
+  document.getElementById('newSnipButton').addEventListener('click', () => {
+    void call('start_snip', { mode: currentMode, delay: config?.capture?.delay_seconds ?? null });
+  });
   document.getElementById('browseFolderButton').addEventListener('click', async () => {
+    if (!config) return;
     const path = await call('pick_output_directory');
     if (path !== INVOKE_FAILED && path !== null) {
       config.output.directory = path;
@@ -899,24 +940,37 @@ function bindUi() {
       await refreshRecents();
     }
   });
-  document.getElementById('restoreDefaultsButton').addEventListener('click', async () => {
-    const restored = await call('reset_config');
-    if (restored !== INVOKE_FAILED) {
-      config = restored;
-      configVersion += 1;
-      renderConfig(false);
-      await refreshRecents();
-    }
+  document.getElementById('restoreDefaultsButton').addEventListener('click', () => {
+    for (const timer of debounceTimers.values()) window.clearTimeout(timer);
+    debounceTimers.clear();
+    configVersion += 1;
+    pendingWrites += 1;
+    saveQueue = saveQueue.then(async () => {
+      const restored = await call('reset_config');
+      pendingWrites -= 1;
+      if (restored !== INVOKE_FAILED) {
+        lastSavedConfig = restored;
+        config = restored;
+        configVersion += 1;
+        renderConfig(false);
+        await refreshRecents();
+      }
+    });
   });
   elements.autostartSwitch.addEventListener('change', async () => {
     const previous = autostartEnabled;
     autostartEnabled = elements.autostartSwitch.checked;
-    const result = await call('set_autostart', { enabled: autostartEnabled });
-    if (result === INVOKE_FAILED) {
-      autostartEnabled = previous;
-      elements.autostartSwitch.checked = previous;
+    elements.autostartSwitch.disabled = true;
+    try {
+      const result = await call('set_autostart', { enabled: autostartEnabled });
+      if (result === INVOKE_FAILED) {
+        autostartEnabled = previous;
+        elements.autostartSwitch.checked = previous;
+      }
+      updateElevationNote();
+    } finally {
+      elements.autostartSwitch.disabled = false;
     }
-    updateElevationNote();
   });
 
   for (const tile of elements.modeTiles) {
@@ -972,9 +1026,17 @@ async function setupEventListeners() {
       if (pendingWrites > 0) return;
       const outputDirectoryChanged = config?.output?.directory !== event.payload.output.directory;
       config = preserveActiveEdit(event.payload);
+      lastSavedConfig = event.payload;
       configVersion += 1;
       renderConfig(true);
       if (outputDirectoryChanged) void refreshRecents();
+    }),
+    listenEvent('autostart-changed', (event) => {
+      if (typeof event.payload === 'boolean') {
+        autostartEnabled = event.payload;
+        elements.autostartSwitch.checked = event.payload;
+        updateElevationNote();
+      }
     }),
   ];
   await Promise.all(subscriptions);
@@ -995,6 +1057,7 @@ async function initialize() {
   markStage('config');
   if (loadedConfig === INVOKE_FAILED) return;
   config = loadedConfig;
+  lastSavedConfig = structuredClone(loadedConfig);
   renderConfig(false);
   markStage('render');
 

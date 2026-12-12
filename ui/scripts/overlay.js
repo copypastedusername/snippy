@@ -1,3 +1,5 @@
+'use strict';
+
 const tauri = window.__TAURI__;
 const invoke = tauri?.core?.invoke;
 const listen = tauri?.event?.listen;
@@ -35,6 +37,9 @@ const state = {
   pointerCss: null,
   dragPointerId: null,
   clickPointerId: null,
+  drawPointerId: null,
+  pendingDragEnd: null,
+  toolbarLayoutKey: '',
   dragStart: null,
   // Modifiers held while dragging a rectangle (snap.js): Alt snaps its sides to edges, Shift keeps
   // a common proportion. `dragMemory` carries the held edges and proportion between moves;
@@ -99,8 +104,8 @@ function toEdge(event) {
 function toImage(event) {
   const { rect, sx, sy } = state.metrics;
   return clampImagePoint({
-    x: Math.round((event.clientX - rect.left) * sx),
-    y: Math.round((event.clientY - rect.top) * sy),
+    x: Math.floor((event.clientX - rect.left) * sx),
+    y: Math.floor((event.clientY - rect.top) * sy),
   });
 }
 
@@ -139,6 +144,11 @@ function requestRedraw() {
 
   state.animationFrame = requestAnimationFrame(() => {
     state.animationFrame = 0;
+    if (state.pendingDragEnd && state.dragPointerId !== null && state.dragStart && state.mode === 'rectangle') {
+      const end = state.pendingDragEnd;
+      state.pendingDragEnd = null;
+      state.rectangle = dragRectangle(end);
+    }
     redraw();
   });
 }
@@ -213,6 +223,21 @@ function preferredMonitor() {
     ?? null;
 }
 
+/** CSS bounds of the monitor containing `point` (image pixels), avoiding virtual-desktop dead space. */
+function monitorCssBounds(point) {
+  const { rect, sx, sy } = state.metrics;
+  const monitor = (point && monitorAt(point)) ?? preferredMonitor();
+  if (!monitor) {
+    return { left: 0, top: 0, right: rect.width, bottom: rect.height };
+  }
+  return {
+    left: clamp(monitor.x / sx, 0, rect.width),
+    top: clamp(monitor.y / sy, 0, rect.height),
+    right: clamp((monitor.x + monitor.width) / sx, 0, rect.width),
+    bottom: clamp((monitor.y + monitor.height) / sy, 0, rect.height),
+  };
+}
+
 /** The mode bar takes this share of its monitor's width, so it looks the same on every screen. */
 const TOOLBAR_SHARE = 0.35;
 /** ...but only ever smaller than its natural size, never below this (still readable on a laptop). */
@@ -226,24 +251,43 @@ function toolbarScale(monitor) {
   return clamp((monitorWidth * TOOLBAR_SHARE) / natural, TOOLBAR_MIN_SCALE, TOOLBAR_MAX_SCALE);
 }
 
-function positionToolbar(monitor = preferredMonitor()) {
+function positionToolbar(monitor = preferredMonitor(), force = false) {
   if (!monitor || !state.meta) {
     return;
   }
 
   const { rect, sx, sy } = state.metrics;
-  const scale = toolbarScale(monitor);
-  toolbar.style.transform = `translateX(-50%) scale(${scale.toFixed(3)})`;
-  const monitorCenter = rect.left + (monitor.x + monitor.width / 2) / sx;
-  const monitorTop = rect.top + monitor.y / sy + 18 * scale;
-  const halfWidth = (toolbar.offsetWidth * scale) / 2;
-  const viewportLeft = rect.left + halfWidth + 4;
-  const viewportRight = rect.left + rect.width - halfWidth - 4;
+  const key = `${monitor.index}:${rect.left}:${rect.top}:${rect.width}:${rect.height}:${sx.toFixed(3)}:${sy.toFixed(3)}`;
+  if (!force && state.toolbarLayoutKey === key) {
+    return;
+  }
+  state.toolbarLayoutKey = key;
 
-  toolbar.style.left = String(clamp(monitorCenter, viewportLeft, viewportRight)) + 'px';
-  toolbar.style.top = String(
-    clamp(monitorTop, rect.top + 4, rect.top + rect.height - toolbar.offsetHeight * scale - 4),
-  ) + 'px';
+  // Read natural layout dimensions once before writing styles to avoid forced reflows.
+  const naturalWidth = toolbar.offsetWidth;
+  const naturalHeight = toolbar.offsetHeight;
+  const monitorWidth = monitor.width / sx;
+  const scale = naturalWidth
+    ? clamp((monitorWidth * TOOLBAR_SHARE) / naturalWidth, TOOLBAR_MIN_SCALE, TOOLBAR_MAX_SCALE)
+    : 1;
+  const monitorLeft = rect.left + monitor.x / sx;
+  const monitorRight = monitorLeft + monitorWidth;
+  const monitorTopEdge = rect.top + monitor.y / sy;
+  const monitorBottomEdge = monitorTopEdge + monitor.height / sy;
+  const monitorCenter = (monitorLeft + monitorRight) / 2;
+  const monitorTop = monitorTopEdge + 18 * scale;
+  const halfWidth = (naturalWidth * scale) / 2;
+  const minLeft = Math.max(rect.left, monitorLeft) + halfWidth + 4;
+  const maxLeft = Math.min(rect.left + rect.width, monitorRight) - halfWidth - 4;
+  const left = minLeft <= maxLeft
+    ? clamp(monitorCenter, minLeft, maxLeft)
+    : monitorCenter;
+  const maxTop = Math.max(monitorTopEdge + 4, Math.min(rect.top + rect.height, monitorBottomEdge) - naturalHeight * scale - 4);
+  const top = clamp(monitorTop, Math.max(rect.top, monitorTopEdge) + 4, maxTop);
+
+  toolbar.style.transform = `translateX(-50%) scale(${scale.toFixed(3)})`;
+  toolbar.style.left = `${left}px`;
+  toolbar.style.top = `${top}px`;
 }
 
 function updateHover(point) {
@@ -494,24 +538,26 @@ function badgeTextWidth(text, maximumWidth = Infinity) {
 }
 
 function layoutSelectionBadge(rectangle, text) {
-  const canvasWidth = state.metrics.rect.width;
-  const canvasHeight = state.metrics.rect.height;
+  const bounds = monitorCssBounds({
+    x: rectangle.x + rectangle.width / 2,
+    y: rectangle.y + rectangle.height / 2,
+  });
   const cssRect = imageRectToCss(rectangle);
   const width = badgeTextWidth(text);
   const height = 24;
 
   let x = cssRect.x + cssRect.width - width;
   let y = cssRect.y + cssRect.height + BADGE_GAP;
-  x = clamp(x, 4, Math.max(4, canvasWidth - width - 4));
+  x = clamp(x, bounds.left + 4, Math.max(bounds.left + 4, bounds.right - width - 4));
 
-  if (y + height > canvasHeight - 4) {
+  if (y + height > bounds.bottom - 4) {
     y = cssRect.y - height - BADGE_GAP;
   }
-  if (y < 4) {
+  if (y < bounds.top + 4) {
     y = clamp(
       cssRect.y + BADGE_GAP,
-      4,
-      Math.max(4, canvasHeight - height - 4),
+      bounds.top + 4,
+      Math.max(bounds.top + 4, bounds.bottom - height - 4),
     );
   }
 
@@ -519,18 +565,20 @@ function layoutSelectionBadge(rectangle, text) {
 }
 
 function layoutTitleBadge(rectangle, text) {
-  const canvasWidth = state.metrics.rect.width;
-  const canvasHeight = state.metrics.rect.height;
+  const bounds = monitorCssBounds({
+    x: rectangle.x + rectangle.width / 2,
+    y: rectangle.y + rectangle.height / 2,
+  });
   const cssRect = imageRectToCss(rectangle);
-  const width = badgeTextWidth(text, Math.min(320, canvasWidth - 8));
+  const width = badgeTextWidth(text, Math.min(320, Math.max(80, bounds.right - bounds.left - 8)));
   const height = 24;
-  const x = clamp(cssRect.x, 4, Math.max(4, canvasWidth - width - 4));
+  const x = clamp(cssRect.x, bounds.left + 4, Math.max(bounds.left + 4, bounds.right - width - 4));
   let y = cssRect.y - height - BADGE_GAP;
 
-  if (y < 4) {
+  if (y < bounds.top + 4) {
     y = cssRect.y + BADGE_GAP;
   }
-  y = clamp(y, 4, Math.max(4, canvasHeight - height - 4));
+  y = clamp(y, bounds.top + 4, Math.max(bounds.top + 4, bounds.bottom - height - 4));
 
   return { x, y, width, height, text };
 }
@@ -600,25 +648,26 @@ function rectanglesOverlap(first, second) {
 
 function loupePosition(badge) {
   const pointer = state.pointerCss;
-  const width = state.metrics.rect.width;
-  const height = state.metrics.rect.height;
+  const bounds = monitorCssBounds(state.pointerImage);
   const rawCandidates = [
     { x: pointer.x + LOUPE_OFFSET, y: pointer.y + LOUPE_OFFSET },
     { x: pointer.x - LOUPE_OFFSET - LOUPE_SIZE, y: pointer.y + LOUPE_OFFSET },
     { x: pointer.x + LOUPE_OFFSET, y: pointer.y - LOUPE_OFFSET - LOUPE_HEIGHT },
     { x: pointer.x - LOUPE_OFFSET - LOUPE_SIZE, y: pointer.y - LOUPE_OFFSET - LOUPE_HEIGHT },
   ];
-  const maximumX = Math.max(0, width - LOUPE_SIZE);
-  const maximumY = Math.max(0, height - LOUPE_HEIGHT);
+  const minX = bounds.left;
+  const minY = bounds.top;
+  const maximumX = Math.max(minX, bounds.right - LOUPE_SIZE);
+  const maximumY = Math.max(minY, bounds.bottom - LOUPE_HEIGHT);
   const candidates = rawCandidates.map((candidate) => ({
-    x: clamp(candidate.x, 0, maximumX),
-    y: clamp(candidate.y, 0, maximumY),
+    x: clamp(candidate.x, minX, maximumX),
+    y: clamp(candidate.y, minY, maximumY),
     width: LOUPE_SIZE,
     height: LOUPE_HEIGHT,
   })).concat([
-    { x: 0, y: 0, width: LOUPE_SIZE, height: LOUPE_HEIGHT },
-    { x: maximumX, y: 0, width: LOUPE_SIZE, height: LOUPE_HEIGHT },
-    { x: 0, y: maximumY, width: LOUPE_SIZE, height: LOUPE_HEIGHT },
+    { x: minX, y: minY, width: LOUPE_SIZE, height: LOUPE_HEIGHT },
+    { x: maximumX, y: minY, width: LOUPE_SIZE, height: LOUPE_HEIGHT },
+    { x: minX, y: maximumY, width: LOUPE_SIZE, height: LOUPE_HEIGHT },
     { x: maximumX, y: maximumY, width: LOUPE_SIZE, height: LOUPE_HEIGHT },
   ]);
 
@@ -895,6 +944,7 @@ async function finishDrawn(rectangle, drawn) {
   } catch (error) {
     console.error('finish_drawn failed:', error);
     setInFlight(false);
+    OverlayDraw.showBar();
     requestRedraw();
   }
 }
@@ -1034,8 +1084,12 @@ canvas.addEventListener('pointerdown', (event) => {
   event.preventDefault();
   updatePointer(event);
 
-  if (OverlayDraw.pointerDown(state.pointerImage, event)) {
-    canvas.setPointerCapture(event.pointerId);
+  const drawOutcome = OverlayDraw.pointerDown(state.pointerImage, event);
+  if (drawOutcome) {
+    if (drawOutcome === 'stroke') {
+      state.drawPointerId = event.pointerId;
+      canvas.setPointerCapture(event.pointerId);
+    }
     return;
   }
 
@@ -1071,7 +1125,8 @@ document.addEventListener('pointermove', (event) => {
   if (event.pointerId === state.dragPointerId && state.dragStart) {
     if (state.mode === 'rectangle') {
       state.dragKeys = { alt: event.altKey, shift: event.shiftKey };
-      state.rectangle = dragRectangle(state.pointerEdge);
+      // Defer snap.js edge scanning to the next animation frame so high-polling mice stay smooth.
+      state.pendingDragEnd = state.pointerEdge;
     } else if (state.mode === 'freeform') {
       const previous = state.freeformPoints[state.freeformPoints.length - 1];
       if (!previous || previous.x !== state.pointerEdge.x || previous.y !== state.pointerEdge.y) {
@@ -1091,7 +1146,11 @@ canvas.addEventListener('pointerup', (event) => {
   }
   if (OverlayDraw.isActive()) {
     updatePointer(event);
-    OverlayDraw.pointerUp();
+    if (event.pointerId === state.drawPointerId) {
+      releasePointer(state.drawPointerId);
+      state.drawPointerId = null;
+    }
+    OverlayDraw.pointerUp(state.pointerImage);
     return;
   }
 
@@ -1100,6 +1159,7 @@ canvas.addEventListener('pointerup', (event) => {
   if (event.pointerId === state.dragPointerId) {
     releasePointer(state.dragPointerId);
     state.dragPointerId = null;
+    state.pendingDragEnd = null;
 
     if (state.mode === 'rectangle' && state.dragStart && state.altHover && dragIsClick()) {
       // Alt + click: the control, window content or window under the pointer, exactly.
@@ -1108,16 +1168,19 @@ canvas.addEventListener('pointerup', (event) => {
       state.dragMemory = null;
       state.dragInfo = null;
       state.altHover = null;
-      state.rectangle = { x: region.x, y: region.y, width: region.width, height: region.height };
-      if (!OverlayDraw.begin(sanitizeRectangle(state.rectangle))) finishRectangle(state.rectangle);
+      const safe = sanitizeRectangle({ x: region.x, y: region.y, width: region.width, height: region.height });
+      state.rectangle = safe;
+      if (!OverlayDraw.begin(safe)) finishRectangle(safe);
     } else if (state.mode === 'rectangle' && state.dragStart) {
       state.dragKeys = { alt: event.altKey, shift: event.shiftKey };
       state.rectangle = dragRectangle(state.pointerEdge);
       state.dragKeys = { alt: false, shift: false };
       state.dragMemory = null;
       state.dragInfo = null;
+      const safe = sanitizeRectangle(state.rectangle);
+      state.rectangle = safe;
       // With Draw on, the selection stays open for marks; otherwise it is kept right away.
-      if (!OverlayDraw.begin(sanitizeRectangle(state.rectangle))) finishRectangle(state.rectangle);
+      if (!OverlayDraw.begin(safe)) finishRectangle(safe);
     } else if (state.mode === 'freeform') {
       const previous = state.freeformPoints[state.freeformPoints.length - 1];
       if (!previous || previous.x !== state.pointerEdge.x || previous.y !== state.pointerEdge.y) {
@@ -1136,14 +1199,23 @@ canvas.addEventListener('pointerup', (event) => {
   requestRedraw();
 });
 
-canvas.addEventListener('pointercancel', (event) => {
+function handlePointerInterruption(event) {
+  if (event.pointerId === state.drawPointerId) {
+    releasePointer(state.drawPointerId);
+    state.drawPointerId = null;
+    OverlayDraw.cancelDraft();
+    return;
+  }
   if (event.pointerId !== state.dragPointerId && event.pointerId !== state.clickPointerId) {
     return;
   }
-
+  state.pendingDragEnd = null;
   clearSelection();
   requestRedraw();
-});
+}
+
+canvas.addEventListener('pointercancel', handlePointerInterruption);
+canvas.addEventListener('lostpointercapture', handlePointerInterruption);
 
 document.addEventListener('contextmenu', (event) => {
   event.preventDefault();
@@ -1152,13 +1224,16 @@ document.addEventListener('contextmenu', (event) => {
 
 /** Pressing or releasing Alt or Shift mid-drag applies at once, without waiting for the pointer. */
 function updateSnapping(event) {
-  if (event.key !== 'Alt' && event.key !== 'Shift') {
+  const isAlt = event.key === 'Alt' || event.key === 'AltGraph'
+    || event.code === 'AltLeft' || event.code === 'AltRight';
+  const isShift = event.key === 'Shift' || event.code === 'ShiftLeft' || event.code === 'ShiftRight';
+  if (!isAlt && !isShift) {
     return;
   }
-  if (event.key === 'Alt') {
+  if (isAlt) {
     // Alt alone would otherwise hand the keyboard to the (invisible) window menu.
     event.preventDefault();
-    state.altHeld = event.type === 'keydown';
+    state.altHeld = event.altKey;
     const before = state.altHover;
     updateAltHover();
     if (state.altHover !== before) requestRedraw();
@@ -1166,6 +1241,7 @@ function updateSnapping(event) {
   if (state.mode !== 'rectangle' || !isDragging() || !state.dragStart || !state.pointerEdge) {
     return;
   }
+  state.pendingDragEnd = null;
   state.dragKeys = { alt: event.altKey, shift: event.shiftKey };
   state.rectangle = dragRectangle(state.pointerEdge);
   requestRedraw();
@@ -1189,7 +1265,9 @@ document.addEventListener('pointermove', updateToolbarHold);
 
 window.addEventListener('blur', () => {
   toolbar.classList.remove('is-held');
-  if (!state.altHeld && !state.altHover) return;
+  const hadDragKeys = state.dragKeys.alt || state.dragKeys.shift;
+  state.dragKeys = { alt: false, shift: false };
+  if (!state.altHeld && !state.altHover && !hadDragKeys) return;
   state.altHeld = false;
   state.altHover = null;
   requestRedraw();
@@ -1263,7 +1341,7 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
-  if (event.ctrlKey && event.key.toLowerCase() === 'a' && state.mode === 'rectangle') {
+  if (event.ctrlKey && !event.altKey && !event.metaKey && event.code === 'KeyA' && state.mode === 'rectangle') {
     event.preventDefault();
     clearSelection();
     const monitor = preferredMonitor();
@@ -1320,7 +1398,8 @@ function dropFocus() {
 
 window.addEventListener('resize', () => {
   updateCanvasMetrics();
-  positionToolbar();
+  positionToolbar(preferredMonitor(), true);
+  if (OverlayDraw.isActive()) OverlayDraw.reposition();
   requestRedraw();
 });
 
@@ -1341,14 +1420,28 @@ async function loadConfig() {
 /** Drops the frame copies while the overlay is hidden; a pending refresh becomes stale. */
 function releaseFrame() {
   state.refreshSequence += 1;
+  if (state.animationFrame) {
+    cancelAnimationFrame(state.animationFrame);
+    state.animationFrame = 0;
+  }
   toolbar.classList.remove('is-held');
   dropFocus();
   clearSelection();
+  releasePointer(state.drawPointerId);
+  state.drawPointerId = null;
+  state.pendingDragEnd = null;
+  state.toolbarLayoutKey = '';
+  state.meta = null;
   state.frameCanvas = null;
   state.snapFrame = null;
   state.framePixels = null;
   state.pointerImage = null;
   state.pointerEdge = null;
+  state.pointerCss = null;
+  state.hoveredWindow = null;
+  state.hoveredMonitor = null;
+  state.altHeld = false;
+  state.altHover = null;
   canvas.width = 1;
   canvas.height = 1;
   setInFlight(false);
@@ -1362,6 +1455,9 @@ async function refreshOverlay(isInitialLoad = false) {
   try {
     // Metadata first: its session number makes sure the pixels belong to the same snip.
     const meta = await invoke('overlay_metadata');
+    if (sequence !== state.refreshSequence) {
+      return;
+    }
     const pixelBuffer = await invoke('overlay_pixels', { session: meta.session });
 
     if (sequence !== state.refreshSequence) {
@@ -1419,12 +1515,15 @@ async function refreshOverlay(isInitialLoad = false) {
     updateCanvasMetrics();
     refreshAccent();
     updateModeControls();
-    positionToolbar();
+    positionToolbar(preferredMonitor(), true);
     // Paint synchronously (the window is still hidden, where animation frames may be paused),
     // then let the backend show the window so the previous capture never flashes.
     redraw();
-    await invoke('overlay_ready');
+    await invoke('overlay_ready', { session: meta.session });
   } catch (error) {
+    if (sequence !== state.refreshSequence) {
+      return;
+    }
     if (!isInitialLoad) {
       console.error('Failed to refresh the selection overlay:', error);
       try {
@@ -1458,15 +1557,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.error('Failed to register overlay listeners:', error);
   }
 
-  await Promise.allSettled([
-    refreshOverlay(true),
-    loadConfig(),
-  ]);
+  const initialTasks = [loadConfig()];
+  if (state.refreshSequence === 0) {
+    initialTasks.push(refreshOverlay(true));
+  }
+  await Promise.allSettled(initialTasks);
 });
 
 OverlayDraw.init({
   state,
   requestRedraw,
+  monitorBounds: monitorCssBounds,
   barScale: () => {
     const monitor = preferredMonitor();
     return monitor ? toolbarScale(monitor) : 1;

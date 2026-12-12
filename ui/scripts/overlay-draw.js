@@ -116,6 +116,7 @@ const OverlayDraw = (() => {
   function selectColour(colour) {
     if (!session) return;
     session.colour = colour;
+    if (textInput) textInput.style.color = colour;
     refreshBar();
   }
 
@@ -128,27 +129,37 @@ const OverlayDraw = (() => {
     }
   }
 
-  /** Under the selection, or above it when there is no room below. */
+  /** Under the selection, or above it when there is no room below, clamped to the active monitor. */
   function placeBar() {
+    if (!session || !deps.state.metrics) return;
     const { rect: canvasRect, sx, sy } = deps.state.metrics;
     const selection = session.rect;
     bar.hidden = false;
     // The same size as the mode bar on this monitor.
-    const scale = deps.barScale();
+    const barScale = deps.barScale();
     bar.style.transformOrigin = '0 0';
-    const width = bar.offsetWidth * scale;
-    const height = bar.offsetHeight * scale;
+    const width = bar.offsetWidth * barScale;
+    const height = bar.offsetHeight * barScale;
+    const bounds = deps.monitorBounds
+      ? deps.monitorBounds({
+        x: selection.x + selection.width / 2,
+        y: selection.y + selection.height / 2,
+      })
+      : { left: 0, top: 0, right: canvasRect.width, bottom: canvasRect.height };
+    const minLeft = bounds.left + 4;
+    const maxLeft = Math.max(minLeft, bounds.right - width - 4);
     const left = Math.min(
-      Math.max(4, selection.x / sx + selection.width / sx / 2 - width / 2),
-      Math.max(4, canvasRect.width - width - 4),
+      Math.max(minLeft, selection.x / sx + selection.width / sx / 2 - width / 2),
+      maxLeft,
     );
     // Below the size badge the overlay draws under the selection's corner.
     let top = (selection.y + selection.height) / sy + 36;
-    if (top + height > canvasRect.height - 4) top = selection.y / sy - height - 10;
-    if (top < 4) top = (selection.y + selection.height) / sy - height - 10;
+    if (top + height > bounds.bottom - 4) top = selection.y / sy - height - 10;
+    if (top < bounds.top + 4) top = (selection.y + selection.height) / sy - height - 10;
+    top = Math.min(Math.max(bounds.top + 4, top), Math.max(bounds.top + 4, bounds.bottom - height - 4));
     bar.style.left = `${Math.round(canvasRect.left + left)}px`;
-    bar.style.top = `${Math.round(canvasRect.top + Math.max(4, top))}px`;
-    bar.style.transform = `scale(${scale.toFixed(3)})`;
+    bar.style.top = `${Math.round(canvasRect.top + top)}px`;
+    bar.style.transform = `scale(${barScale.toFixed(3)})`;
   }
 
   /** Called when a rectangle drag ends: true when the selection now waits for drawing. */
@@ -222,19 +233,22 @@ const OverlayDraw = (() => {
     }
   }
 
-  /** Pointer handlers; each returns true when the draw session took the event. */
+  /** Pointer handlers; pointerDown returns 'stroke' when pointer capture is needed, 'handled' otherwise. */
   function pointerDown(point, event) {
     if (!session) return false;
     commitText();
-    if (!inside(point)) return true;
+    if (!inside(point)) return 'handled';
     if (session.tool === 'text') {
       openTextInput(point, event);
-      return true;
+      return 'handled';
     }
     const mark = newMark(point);
-    if (mark) session.draft = { mark, start: point };
-    deps.requestRedraw();
-    return true;
+    if (mark) {
+      session.draft = { mark, start: point };
+      deps.requestRedraw();
+      return 'stroke';
+    }
+    return 'handled';
   }
 
   function pointerMove(point) {
@@ -246,9 +260,12 @@ const OverlayDraw = (() => {
     return true;
   }
 
-  function pointerUp() {
+  function pointerUp(point) {
     if (!session) return false;
     if (session.draft) {
+      if (point) {
+        grow(session.draft.mark, session.draft.start, clampToSelection(point));
+      }
       const { mark } = session.draft;
       const empty = ('w' in mark && (mark.w < 2 || mark.h < 2))
         || ('x1' in mark && Math.hypot(mark.x2 - mark.x1, mark.y2 - mark.y1) < 3);
@@ -257,6 +274,12 @@ const OverlayDraw = (() => {
       deps.requestRedraw();
     }
     return true;
+  }
+
+  function cancelDraft() {
+    if (!session || !session.draft) return;
+    session.draft = null;
+    deps.requestRedraw();
   }
 
   function openTextInput(point, event) {
@@ -269,8 +292,13 @@ const OverlayDraw = (() => {
     textInput.dataset.x = String(point.x);
     textInput.dataset.y = String(point.y - size / 2);
     textInput.dataset.size = String(size);
+    textInput.addEventListener('contextmenu', (menuEvent) => {
+      // Allow right-clicking inside the text box without cancelling the whole snip.
+      menuEvent.stopPropagation();
+    });
     textInput.addEventListener('keydown', (keyEvent) => {
       keyEvent.stopPropagation();
+      if (keyEvent.isComposing || keyEvent.keyCode === 229) return;
       if (keyEvent.key === 'Enter') {
         keyEvent.preventDefault();
         commitText();
@@ -359,18 +387,41 @@ const OverlayDraw = (() => {
     if (!session) return;
     commitText();
     const { x, y, width, height } = session.rect;
-    const target = document.createElement('canvas');
-    target.width = width;
-    target.height = height;
-    const context = target.getContext('2d');
-    context.drawImage(deps.state.frameCanvas, x, y, width, height, 0, 0, width, height);
-    context.translate(-x, -y);
-    for (const mark of session.marks) drawMark(context, mark);
-    const pixels = context.getImageData(0, 0, width, height).data;
-    const marks = session.marks.length;
+    let drawn = null;
+    if (session.marks.length > 0) {
+      const target = document.createElement('canvas');
+      target.width = width;
+      target.height = height;
+      const context = target.getContext('2d');
+      context.drawImage(deps.state.frameCanvas, x, y, width, height, 0, 0, width, height);
+      context.translate(-x, -y);
+      for (const mark of session.marks) drawMark(context, mark);
+      const pixels = context.getImageData(0, 0, width, height).data;
+      drawn = { width, height, pixels };
+    }
     bar.hidden = true;
-    deps.keep(session.rect, marks > 0 ? { width, height, pixels } : null);
+    deps.keep(session.rect, drawn);
   }
 
-  return { init, begin, isActive, reset, pointerDown, pointerMove, pointerUp, key, paint };
+  function showBar() {
+    if (session && bar) {
+      bar.hidden = false;
+      placeBar();
+    }
+  }
+
+  return {
+    init,
+    begin,
+    isActive,
+    reset,
+    reposition: placeBar,
+    showBar,
+    cancelDraft,
+    pointerDown,
+    pointerMove,
+    pointerUp,
+    key,
+    paint,
+  };
 })();

@@ -16,15 +16,57 @@
 //! `--after-update=<pid>`) waits for this one to exit, then deletes the leftover.
 
 use serde::Serialize;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use windows::core::HSTRING;
 use windows::Foundation::Uri;
-use windows::Storage::Streams::DataReader;
-use windows::Web::Http::HttpClient;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
+use windows::Web::Http::Filters::{HttpBaseProtocolFilter, HttpCacheReadBehavior};
+use windows::Web::Http::{HttpClient, HttpCompletionOption};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+struct WinRtGuard {
+    uninitialize: bool,
+    _same_thread: PhantomData<*const ()>,
+}
+
+impl WinRtGuard {
+    fn enter() -> Self {
+        static MTA_ANCHOR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        MTA_ANCHOR.get_or_init(|| {
+            // SAFETY: keeps the process-wide MTA alive while individual worker threads leave it.
+            let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+        });
+        // SAFETY: paired with RoUninitialize on Drop when S_OK or S_FALSE is returned.
+        let result = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        Self {
+            uninitialize: result
+                .map(|()| true)
+                .or_else(|e| {
+                    if e.code() == RPC_E_CHANGED_MODE {
+                        Ok(false)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .unwrap_or(false),
+            _same_thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for WinRtGuard {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: matches RoInitialize on this thread.
+            unsafe { RoUninitialize() };
+        }
+    }
+}
 
 /// `owner/name` of the GitHub repository whose releases are checked; overridable at build time.
 const REPOSITORY: &str = match option_env!("SNIPPY_UPDATE_REPOSITORY") {
@@ -151,6 +193,11 @@ pub fn offered_version() -> Option<String> {
     lock(&AVAILABLE)
         .as_ref()
         .map(|release| display_version(&release.version))
+}
+
+/// Clears any pending update offer (for example when automatic update checks are turned off).
+pub fn clear_offered() {
+    *lock(&AVAILABLE) = None;
 }
 
 fn status(offered: Option<&Release>) -> UpdateStatus {
@@ -358,7 +405,11 @@ fn file_version(path: &Path) -> Option<(u64, u64, u64)> {
         {
             return None;
         }
-        let fixed = &*(info as *const VS_FIXEDFILEINFO);
+        // `data` is a `Vec<u8>` (1-byte aligned), so read unaligned to avoid UB.
+        let fixed = std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>());
+        if fixed.dwSignature != 0xFEEF_04BD {
+            return None;
+        }
         Some((
             u64::from(fixed.dwFileVersionMS >> 16),
             u64::from(fixed.dwFileVersionMS & 0xFFFF),
@@ -374,29 +425,59 @@ fn swap_in(
     bytes: &[u8],
     check: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    use std::io::Write;
     let staged = sibling(current, "new");
     let old = sibling(current, "old");
-    std::fs::write(&staged, bytes).map_err(|error| {
-        format!(
+    let _ = std::fs::remove_file(&staged);
+    let write_result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!(
             "Snippy cannot write next to itself in {} ({error}). Download the update from the release page instead.",
             current.parent().unwrap_or(current).display()
-        )
-    })?;
+        ));
+    }
     if let Err(error) = check(&staged) {
         let _ = std::fs::remove_file(&staged);
         return Err(error);
     }
     let _ = std::fs::remove_file(&old);
-    if let Err(error) = std::fs::rename(current, &old) {
+    if let Err(error) = rename_with_retry(current, &old) {
         let _ = std::fs::remove_file(&staged);
         return Err(format!("Could not move the running exe aside: {error}"));
     }
-    if let Err(error) = std::fs::rename(&staged, current) {
-        let _ = std::fs::rename(&old, current);
+    if let Err(error) = rename_with_retry(&staged, current) {
+        let _ = rename_with_retry(&old, current);
         let _ = std::fs::remove_file(&staged);
         return Err(format!("Could not put the new exe in place: {error}"));
     }
     Ok(())
+}
+
+/// Brief retry around `rename`: Windows Defender often holds a newly written `.exe` for a moment
+/// right after creation/inspection.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 0..6 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 5 => {
+                let sharing = matches!(error.raw_os_error(), Some(5 | 32 | 33));
+                if !sharing {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(150 * (attempt + 1)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    std::fs::rename(from, to)
 }
 
 fn sibling(exe: &Path, suffix: &str) -> PathBuf {
@@ -466,21 +547,28 @@ impl From<windows::core::Error> for HttpError {
     }
 }
 
-/// A blocking HTTPS GET through Windows' own HTTP stack (system proxy and certificates).
+/// A blocking HTTPS GET through Windows' own HTTP stack (system proxy and certificates), with
+/// WinINet cache bypassed, bounded streaming against `MAX_DOWNLOAD_BYTES`, and a wall-clock timeout.
 fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, HttpError> {
-    // SAFETY: joins the calling worker thread to the multithreaded apartment; repeated calls are
-    // harmless (they report the apartment already exists).
-    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    let client = HttpClient::new()?;
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+    const CHUNK_SIZE: u32 = 64 * 1024;
+    let _winrt = WinRtGuard::enter();
+    let filter = HttpBaseProtocolFilter::new()?;
+    if let Ok(cache) = filter.CacheControl() {
+        let _ = cache.SetReadBehavior(HttpCacheReadBehavior::NoCache);
+    }
+    let client = HttpClient::Create(&filter)?;
     let headers = client.DefaultRequestHeaders()?;
     headers.TryAppendWithoutValidation(
         &HSTRING::from("User-Agent"),
         &HSTRING::from(format!("Snippy/{}", current_version())),
     )?;
     headers.TryAppendWithoutValidation(&HSTRING::from("Accept"), &HSTRING::from(accept))?;
-    let response = client
-        .GetAsync(&Uri::CreateUri(&HSTRING::from(url))?)?
-        .get()?;
+    let uri = Uri::CreateUri(&HSTRING::from(url))?;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+
+    let response_op = client.GetWithOptionAsync(&uri, HttpCompletionOption::ResponseHeadersRead)?;
+    let response = wait_with_deadline(&response_op, deadline, || response_op.GetResults())?;
     if !response.IsSuccessStatusCode()? {
         return Err(HttpError::Status(response.StatusCode()?.0));
     }
@@ -498,16 +586,59 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, HttpError> {
             ));
         }
     }
-    let buffer = content.ReadAsBufferAsync()?.get()?;
-    let length = buffer.Length()?;
-    if u64::from(length) > MAX_DOWNLOAD_BYTES {
-        return Err(HttpError::Other(
-            "the download is unexpectedly large".to_owned(),
-        ));
+    let stream_op = content.ReadAsInputStreamAsync()?;
+    let stream = wait_with_deadline(&stream_op, deadline, || stream_op.GetResults())?;
+    let mut bytes = Vec::new();
+    let chunk_buffer = Buffer::Create(CHUNK_SIZE)?;
+    loop {
+        let read_op = stream.ReadAsync(&chunk_buffer, CHUNK_SIZE, InputStreamOptions::Partial)?;
+        let filled = wait_with_deadline(&read_op, deadline, || read_op.GetResults())?;
+        let len = filled.Length()? as usize;
+        if len == 0 {
+            break;
+        }
+        if (bytes.len() as u64).saturating_add(len as u64) > MAX_DOWNLOAD_BYTES {
+            return Err(HttpError::Other(
+                "the download is unexpectedly large".to_owned(),
+            ));
+        }
+        let start = bytes.len();
+        bytes.resize(start + len, 0);
+        DataReader::FromBuffer(&filled)?.ReadBytes(&mut bytes[start..])?;
     }
-    let mut bytes = vec![0_u8; length as usize];
-    DataReader::FromBuffer(&buffer)?.ReadBytes(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Waits for a WinRT async operation up to `deadline`, cancelling it if time runs out.
+fn wait_with_deadline<Op, T>(
+    op: &Op,
+    deadline: Instant,
+    results: impl FnOnce() -> windows::core::Result<T>,
+) -> Result<T, HttpError>
+where
+    Op: windows::core::Interface,
+{
+    use windows::Foundation::{AsyncStatus, IAsyncInfo};
+    let info: IAsyncInfo = op.cast()?;
+    loop {
+        match info.Status()? {
+            AsyncStatus::Completed => return results().map_err(HttpError::from),
+            AsyncStatus::Error => {
+                let code = info.ErrorCode()?;
+                return Err(HttpError::from(windows::core::Error::from(code)));
+            }
+            AsyncStatus::Canceled => {
+                return Err(HttpError::Other("the request was cancelled".to_owned()));
+            }
+            _ => {
+                if Instant::now() >= deadline {
+                    let _ = info.Cancel();
+                    return Err(HttpError::Other("the request timed out".to_owned()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
 }
 
 /// Reads GitHub's "latest release" JSON. A release without both assets is not installable.
@@ -545,7 +676,11 @@ fn parse_release(body: &[u8]) -> Result<Option<Release>, String> {
     });
     Ok(Some(Release {
         version,
-        page: json["html_url"].as_str().unwrap_or_default().to_owned(),
+        page: json["html_url"]
+            .as_str()
+            .filter(|url| url.starts_with("https://"))
+            .unwrap_or_default()
+            .to_owned(),
         exe_url,
         signature_url,
         exe_sha256,
@@ -570,14 +705,24 @@ fn offer(
     }
 }
 
-/// SHA-256 of the running exe, computed once.
+/// SHA-256 of the running exe, streamed from disk and cached once computed.
 fn own_sha256() -> Option<&'static str> {
-    static OWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| {
-        let exe = std::env::current_exe().ok()?;
-        std::fs::read(exe).ok().map(|bytes| sha256_hex(&bytes))
-    })
-    .as_deref()
+    use sha2::{Digest, Sha256};
+    static OWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(hash) = OWN.get() {
+        return Some(hash.as_str());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut file = std::fs::File::open(exe).ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    let hash: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let _ = OWN.set(hash);
+    OWN.get().map(String::as_str)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

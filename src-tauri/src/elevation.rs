@@ -1,21 +1,52 @@
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, HANDLE, HWND, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
     TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
+};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, SW_HIDE,
     SW_SHOWNORMAL,
 };
+
+struct StaComGuard {
+    uninitialize: bool,
+    _same_thread: PhantomData<*const ()>,
+}
+
+impl StaComGuard {
+    fn enter() -> Self {
+        // SAFETY: balanced by Drop whenever CoInitializeEx returns S_OK or S_FALSE.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self {
+            uninitialize: hr.is_ok() && hr != RPC_E_CHANGED_MODE,
+            _same_thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: pairs CoInitializeEx on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 struct OwnedHandle(HANDLE);
 
@@ -85,6 +116,14 @@ pub fn can_run_as_administrator() -> bool {
     })
 }
 
+/// True when this process should attempt an elevated hand-over (`run_as_admin` is on, the account
+/// can elevate, and we are not already elevated).
+pub fn should_hand_over(config: &crate::config::Config) -> bool {
+    config.behavior.run_as_admin
+        && can_run_as_administrator()
+        && matches!(is_elevated(), Ok(false))
+}
+
 /// Hands this start over to an elevated copy when "Run as administrator" is on and this process
 /// is not elevated. Returns true when this process should exit.
 pub fn hand_over_if_configured(config: &crate::config::Config) -> bool {
@@ -129,6 +168,7 @@ fn hand_over() -> bool {
 }
 
 pub fn relaunch_elevated() -> Result<bool, String> {
+    let _com = StaComGuard::enter();
     let executable = std::env::current_exe()
         .map_err(|error| format!("Failed to determine the executable path: {error}"))?;
     let executable: Vec<u16> = executable
@@ -136,18 +176,21 @@ pub fn relaunch_elevated() -> Result<bool, String> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let result = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(executable.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+    let verb = wide("runas");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(executable.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
-    Ok(result.0 as isize > 32)
+    // SAFETY: `verb` and `executable` are NUL-terminated and live across the synchronous call.
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => Ok(true),
+        Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
+        Err(error) => Err(format!("Windows refused to elevate Snippy: {error}")),
+    }
 }
 
 /// Run a program elevated and wait for it to finish. Used for the one-off privileged operations
@@ -162,6 +205,7 @@ pub fn run_elevated_and_wait(program: &str, arguments: &[&str]) -> Result<(), St
 /// Runs a program elevated, waits for it and returns its exit code. Declining the UAC prompt is
 /// reported as such.
 pub fn run_elevated_for_code(program: &str, arguments: &[&str]) -> Result<i32, String> {
+    let _com = StaComGuard::enter();
     let program: Vec<u16> = wide(program);
     let parameters: Vec<u16> = wide(&quote_arguments(arguments));
     let verb: Vec<u16> = wide("runas");
@@ -176,7 +220,7 @@ pub fn run_elevated_for_code(program: &str, arguments: &[&str]) -> Result<i32, S
     };
     unsafe { ShellExecuteExW(&mut info) }.map_err(|error| {
         // ERROR_CANCELLED: the user said no to the UAC prompt.
-        if error.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
+        if error.code() == ERROR_CANCELLED.to_hresult() {
             "Administrator rights were not given".to_owned()
         } else {
             format!(
@@ -189,14 +233,20 @@ pub fn run_elevated_for_code(program: &str, arguments: &[&str]) -> Result<i32, S
         return Err("Elevated helper did not start".to_owned());
     }
     let process = OwnedHandle(info.hProcess);
-    unsafe { WaitForSingleObject(process.0, 60_000) };
+    // SAFETY: `process.0` is a valid process handle owned by `process`.
+    let wait = unsafe { WaitForSingleObject(process.0, 60_000) };
+    if wait == WAIT_TIMEOUT {
+        return Err("The elevated helper did not finish in time".to_owned());
+    }
+    if wait != WAIT_OBJECT_0 {
+        return Err(format!(
+            "Failed while waiting for the elevated helper: {}",
+            windows::core::Error::from_win32()
+        ));
+    }
     let mut code = 0_u32;
     unsafe { GetExitCodeProcess(process.0, &mut code) }
         .map_err(|error| format!("Could not read the elevated exit code: {error}"))?;
-    // STILL_ACTIVE: it did not finish within the wait.
-    if code == 259 {
-        return Err("The elevated helper did not finish in time".to_owned());
-    }
     Ok(code as i32)
 }
 
@@ -248,14 +298,57 @@ fn info_file(program: &[u16]) -> String {
     String::from_utf16_lossy(&program[..program.len().saturating_sub(1)])
 }
 
+/// Quotes arguments following Windows `CommandLineToArgvW` / MSVC CRT rules so trailing
+/// backslashes and embedded quotes cannot break out of an argument.
 fn quote_arguments(arguments: &[&str]) -> String {
     arguments
         .iter()
-        .map(|argument| format!("\"{}\"", argument.replace('"', "\\\"")))
+        .map(|argument| quote_argument(argument))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
+fn quote_argument(argument: &str) -> String {
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in argument.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                quoted.push('\\');
+            }
+            quoted.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                quoted.push('\\');
+            }
+            backslashes = 0;
+            quoted.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
+}
+
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_arguments;
+
+    #[test]
+    fn quotes_trailing_backslashes_and_embedded_quotes_safely() {
+        assert_eq!(
+            quote_arguments(&[r"C:\Temp\", r#"a\"b"#, "/F"]),
+            r#""C:\Temp\\" "a\\\"b" "/F""#
+        );
+    }
 }

@@ -6,8 +6,7 @@
     "editor"
   ],
   "permissions": [
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
+    "allow-editor-ready",
     "allow-editor-info",
     "allow-editor-pixels",
     "allow-editor-unsaved",

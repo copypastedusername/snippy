@@ -10,7 +10,9 @@ const textFont = (size) => `600 ${size}px "Segoe UI", "Segoe UI Emoji", sans-ser
 
 /** A contrasting halo colour for the outline option: dark around light colours and vice versa. */
 function haloFor(color) {
-  const hex = color.replace('#', '');
+  let hex = String(color || '').replace('#', '').trim();
+  if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
+  if (!/^[0-9a-fA-F]{6}$/.test(hex)) return 'rgba(0,0,0,0.85)';
   const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
   return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? 'rgba(0,0,0,0.85)' : 'rgba(255,255,255,0.95)';
 }
@@ -67,7 +69,7 @@ function drawMark(target, mark) {
       const build = () => {
         target.beginPath();
         if (mark.type === 'rect') target.rect(mark.x, mark.y, mark.w, mark.h);
-        else target.ellipse(mark.x + mark.w / 2, mark.y + mark.h / 2, mark.w / 2, mark.h / 2, 0, 0, Math.PI * 2);
+        else target.ellipse(mark.x + mark.w / 2, mark.y + mark.h / 2, Math.abs(mark.w / 2), Math.abs(mark.h / 2), 0, 0, Math.PI * 2);
       };
       if (mark.fill) { build(); target.fillStyle = mark.color; target.globalAlpha = 0.35; target.fill(); target.globalAlpha = 1; }
       strokePath(target, mark, build);

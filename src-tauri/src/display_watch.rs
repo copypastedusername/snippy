@@ -20,8 +20,8 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, WM_DISPLAYCHANGE,
-    WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 /// How long the desktop gets to redraw after it comes back before a snip grabs it.
@@ -50,6 +50,8 @@ struct State {
     locked: bool,
     /// Unknown until Windows first reports it (it does right after registration).
     display: Option<DisplayPower>,
+    /// True once the display reported Off and has not yet returned to On (handles Off -> Dimmed -> On).
+    was_off: bool,
     /// When the desktop last came back; the next grab waits until `SETTLE` after it.
     returned_at: Option<Instant>,
     /// Counts every event, so a grab can tell that something happened while it ran.
@@ -72,6 +74,9 @@ static POWER: Mutex<Option<isize>> = Mutex::new(None);
 /// loop runs, so no notification can arrive between the registration and the lock-state reading
 /// that follows it (Snippy may start on a locked desktop). Without this, snips never wait.
 pub fn register(window: HWND) {
+    // Initialise state before registering notifications so any message delivered synchronously
+    // during `RegisterPowerSettingNotification` is recorded rather than dropped.
+    *lock() = Some(State::default());
     // SAFETY: `window` is the live receiver window of the calling thread; `unregister` undoes both.
     let (sessions, power) = unsafe {
         (
@@ -95,10 +100,10 @@ pub fn register(window: HWND) {
             false
         }
     };
-    *lock() = Some(State {
-        locked,
-        ..State::default()
-    });
+    let mut state = lock();
+    if let Some(current) = state.as_mut() {
+        current.locked = locked;
+    }
 }
 
 /// Stops listening; snips no longer wait. Call it before the window goes away.
@@ -159,7 +164,7 @@ unsafe fn decode(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Event> 
     match (message, wparam.0 as u32) {
         (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some(Event::Locked),
         (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => Some(Event::Unlocked),
-        (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT) => Some(Event::Returned),
+        (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => Some(Event::Returned),
         (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => Some(Event::Returned),
         (WM_DISPLAYCHANGE, _) => Some(Event::LayoutChanged),
         (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) if lparam.0 != 0 => {
@@ -209,13 +214,20 @@ fn apply(state: State, event: Event, now: Instant) -> State {
             ..returned
         },
         Event::Returned | Event::LayoutChanged => returned,
-        // Only a real Off → On transition brings an image back; the first report after
-        // registration and repeated "on" reports do not.
+        // Only a real Off → On transition (including Off → Dimmed → On) brings an image back;
+        // the first report after registration and repeated "on" reports do not.
         Event::Display(power) => {
-            let woke = power == DisplayPower::On && state.display == Some(DisplayPower::Off);
+            let woke = power == DisplayPower::On
+                && (state.display == Some(DisplayPower::Off) || state.was_off);
+            let was_off = match power {
+                DisplayPower::Off => true,
+                DisplayPower::On => false,
+                DisplayPower::Dimmed => state.was_off,
+            };
             let next = if woke { returned } else { state };
             State {
                 display: Some(power),
+                was_off,
                 ..next
             }
         }
@@ -257,7 +269,7 @@ fn session_is_locked() -> bool {
             return false;
         }
         let locked = (size as usize) >= std::mem::size_of::<WTSINFOEXW>() && {
-            let info = &*(buffer.0 as *const WTSINFOEXW);
+            let info = std::ptr::read_unaligned(buffer.0.cast::<WTSINFOEXW>());
             info.Level == 1
                 && info.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK
         };

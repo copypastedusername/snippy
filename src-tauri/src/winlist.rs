@@ -160,7 +160,7 @@ const MAX_REGIONS: usize = 4000;
 /// A client area this close to its window on every side is the window (self-drawn title bars).
 const CLIENT_TOLERANCE: i32 = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Bounds {
     left: i32,
     top: i32,
@@ -242,37 +242,61 @@ fn child_bounds(window: HWND, clip: Bounds) -> Vec<Bounds> {
     children.found
 }
 
-/// The window's client area in screen pixels.
+/// The window's client area in screen pixels (handles RTL windows and avoids i32 overflow).
 fn client_bounds(window: HWND) -> Option<Bounds> {
     let mut rect = RECT::default();
     // SAFETY: plain queries on a window handle; a stale handle makes them fail.
     unsafe {
         GetClientRect(window, &mut rect).ok()?;
-        let mut corner = POINT { x: 0, y: 0 };
-        if !ClientToScreen(window, &mut corner).as_bool() {
+        let mut top_left = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut bottom_right = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        if !ClientToScreen(window, &mut top_left).as_bool()
+            || !ClientToScreen(window, &mut bottom_right).as_bool()
+        {
             return None;
         }
-        Some(Bounds {
-            left: corner.x,
-            top: corner.y,
-            right: corner.x + rect.right,
-            bottom: corner.y + rect.bottom,
+        let left = top_left.x.min(bottom_right.x);
+        let right = top_left.x.max(bottom_right.x);
+        let top = top_left.y.min(bottom_right.y);
+        let bottom = top_left.y.max(bottom_right.y);
+        (right > left && bottom > top).then_some(Bounds {
+            left,
+            top,
+            right,
+            bottom,
         })
     }
 }
 
 /// Hover regions for `windows` (topmost first, frame pixels), in the order ShareX tries them:
 /// for each window from the top, its controls (smallest first), its client area, then the window.
-/// A control or client area wholly inside a region already listed is hidden behind it and dropped.
+/// A window or control wholly behind a higher-z-order window is dropped without enumerating its children.
 pub fn window_regions(windows: &[WindowEntry], origin: (i32, i32)) -> Vec<Region> {
     let mut accepted: Vec<(Bounds, RegionKind)> = Vec::new();
+    let mut occluders: Vec<Bounds> = Vec::with_capacity(windows.len());
     for entry in windows {
         let window = Bounds {
-            left: origin.0 + entry.x,
-            top: origin.1 + entry.y,
-            right: origin.0 + entry.x + entry.width as i32,
-            bottom: origin.1 + entry.y + entry.height as i32,
+            left: origin.0.saturating_add(entry.x),
+            top: origin.1.saturating_add(entry.y),
+            right: origin
+                .0
+                .saturating_add(entry.x)
+                .saturating_add(entry.width as i32),
+            bottom: origin
+                .1
+                .saturating_add(entry.y)
+                .saturating_add(entry.height as i32),
         };
+        // Skip windows completely covered by a higher-z-order window.
+        if occluders.iter().any(|above| above.contains(window)) {
+            continue;
+        }
         let hwnd = HWND(entry.id as usize as *mut c_void);
         let mut inner: Vec<(Bounds, RegionKind)> = child_bounds(hwnd, window)
             .into_iter()
@@ -285,16 +309,23 @@ pub fn window_regions(windows: &[WindowEntry], origin: (i32, i32)) -> Vec<Region
         }
         // Smallest first, so the innermost control under the pointer wins.
         inner.sort_by_key(|(bounds, _)| bounds.area());
+        let mut seen = std::collections::HashSet::with_capacity(inner.len());
         for (bounds, kind) in inner {
             if accepted.len() >= MAX_REGIONS {
                 break;
             }
-            if bounds == window || accepted.iter().any(|(kept, _)| kept.contains(bounds)) {
+            if bounds == window
+                || occluders.iter().any(|above| above.contains(bounds))
+                || !seen.insert(bounds)
+            {
                 continue;
             }
             accepted.push((bounds, kind));
         }
-        accepted.push((window, RegionKind::Window));
+        if accepted.len() < MAX_REGIONS {
+            accepted.push((window, RegionKind::Window));
+        }
+        occluders.push(window);
     }
     accepted
         .into_iter()

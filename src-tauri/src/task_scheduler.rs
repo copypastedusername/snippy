@@ -91,7 +91,7 @@ pub fn repoint(name: &str, program: &Path) -> Result<(), String> {
             let definition = task.Definition()?;
             let action = exec_action(&definition)?
                 .ok_or_else(|| windows::core::Error::from(ERROR_FILE_NOT_FOUND.to_hresult()))?;
-            action.SetPath(&bstr(program))?;
+            action.SetPath(&quoted_bstr(program))?;
             if let Some(parent) = program.parent() {
                 action.SetWorkingDirectory(&bstr(parent))?;
             }
@@ -163,6 +163,20 @@ fn program_path(raw: &[u16]) -> Option<PathBuf> {
 fn bstr(path: &Path) -> BSTR {
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     BSTR::from_wide(&wide).unwrap_or_default()
+}
+
+/// Quotes a program path when it contains spaces, so Task Scheduler never splits it.
+fn quoted_bstr(path: &Path) -> BSTR {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&u16::from(b' ')) {
+        let mut quoted = Vec::with_capacity(wide.len() + 2);
+        quoted.push(u16::from(b'"'));
+        quoted.extend_from_slice(&wide);
+        quoted.push(u16::from(b'"'));
+        BSTR::from_wide(&quoted).unwrap_or_default()
+    } else {
+        BSTR::from_wide(&wide).unwrap_or_default()
+    }
 }
 
 /// COM for the current thread, released on drop when this guard set it up. A thread that already

@@ -49,6 +49,15 @@
   let focusInside = false;
   let autoDismiss = false;
   let actionInFlight = false;
+  let notificationId = 0;
+
+  function clearInteractionState() {
+    pointerInside = false;
+    focusInside = false;
+    if (document.activeElement instanceof HTMLElement && card.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+  }
 
   function errorMessage(error) {
     if (typeof error === "string" && error.trim()) {
@@ -156,6 +165,8 @@
   }
 
   function renderSuccess(result) {
+    notificationId += 1;
+    clearInteractionState();
     capturePath = typeof result?.path === "string" && result.path ? result.path : null;
     const width = Number.isFinite(result?.width) ? result.width : 0;
     const height = Number.isFinite(result?.height) ? result.height : 0;
@@ -169,8 +180,13 @@
     }
     detail.title = capturePath || "";
 
-    thumbnail.src = typeof result?.thumbnail === "string" ? result.thumbnail : "";
-    thumbnail.hidden = false;
+    if (typeof result?.thumbnail === "string" && result.thumbnail) {
+      thumbnail.src = result.thumbnail;
+      thumbnail.hidden = false;
+    } else {
+      thumbnail.removeAttribute("src");
+      thumbnail.hidden = true;
+    }
     errorVisual.hidden = true;
     textVisual.hidden = true;
     updateVisual.hidden = true;
@@ -189,6 +205,8 @@
   }
 
   function renderError(message) {
+    notificationId += 1;
+    clearInteractionState();
     capturePath = null;
     title.textContent = "Capture failed";
     setDetail(errorMessage(message), true);
@@ -216,6 +234,8 @@
 
   /** A colour, text or QR code the overlay put on the clipboard (C or T). */
   function renderText(copied) {
+    notificationId += 1;
+    clearInteractionState();
     capturePath = null;
     title.textContent = copied?.title || "Copied to clipboard";
     setDetail(copied?.detail || "");
@@ -227,9 +247,12 @@
     updateVisual.hidden = true;
     updateActions.hidden = true;
     textVisual.hidden = false;
-    // A picked colour fills the preview square.
-    textVisual.style.background = copied?.swatch || "";
-    textVisual.classList.toggle("is-swatch", Boolean(copied?.swatch));
+    // A picked colour fills the preview square (validate hex defensively).
+    const swatch = typeof copied?.swatch === "string" && /^#[0-9a-fA-F]{6}$/.test(copied.swatch)
+      ? copied.swatch
+      : "";
+    textVisual.style.background = swatch;
+    textVisual.classList.toggle("is-swatch", Boolean(swatch));
     makePreviewInteractive(null);
 
     actions.hidden = true;
@@ -244,6 +267,8 @@
   }
 
   function renderUpdate(notice) {
+    notificationId += 1;
+    clearInteractionState();
     capturePath = null;
     // "Snippy update" names the app (the logo sits before it); the line below shows the jump,
     // the new version in the accent colour.
@@ -282,6 +307,7 @@
     if (actionInFlight) {
       return;
     }
+    const id = notificationId;
     actionInFlight = true;
     autoDismiss = false;
     pauseDismissTimer();
@@ -290,14 +316,22 @@
     updateLaterButton.disabled = true;
     setDetail("Downloading…");
 
-    // On success Snippy restarts on the new version, so only a failure returns here.
-    const result = await call("install_update");
-    actionInFlight = false;
-    updateLaterButton.disabled = false;
-    if (!result.ok) {
-      updateNowButton.disabled = false;
-      updateNowButton.textContent = "Update";
-      keepOpenWithError(result.error);
+    try {
+      // On success Snippy restarts on the new version, so only a failure returns here.
+      const result = await call("install_update");
+      if (id !== notificationId) {
+        return;
+      }
+      updateLaterButton.disabled = false;
+      if (!result.ok) {
+        updateNowButton.disabled = false;
+        updateNowButton.textContent = "Update";
+        keepOpenWithError(result.error);
+      }
+    } finally {
+      if (id === notificationId) {
+        actionInFlight = false;
+      }
     }
   }
 
@@ -308,14 +342,22 @@
     detail.title = message;
   }
 
-  async function dismiss() {
+  async function dismiss(expectedId = notificationId) {
+    if (expectedId !== notificationId) {
+      return;
+    }
     autoDismiss = false;
     pauseDismissTimer();
+    clearInteractionState();
     const result = await call("hide_flyout");
-
+    if (expectedId !== notificationId) {
+      return;
+    }
     if (!result.ok) {
       keepOpenWithError(result.error);
+      return;
     }
+    thumbnail.removeAttribute("src");
   }
 
   async function runAndDismiss(command) {
@@ -323,16 +365,26 @@
       return;
     }
 
+    const id = notificationId;
+    const targetPath = capturePath;
     actionInFlight = true;
     pauseDismissTimer();
-    const result = await call(command, { path: capturePath });
-    if (!result.ok) {
-      // The file may be gone or its folder unreachable: say so instead of closing silently.
-      actionInFlight = false;
-      keepOpenWithError(result.error);
-      return;
+    try {
+      const result = await call(command, { path: targetPath });
+      if (id !== notificationId) {
+        return;
+      }
+      if (!result.ok) {
+        // The file may be gone or its folder unreachable: say so instead of closing silently.
+        keepOpenWithError(result.error);
+        return;
+      }
+      await dismiss(id);
+    } finally {
+      if (id === notificationId) {
+        actionInFlight = false;
+      }
     }
-    await dismiss();
   }
 
   async function copyCapture() {
@@ -340,21 +392,29 @@
       return;
     }
 
+    const id = notificationId;
+    const targetPath = capturePath;
     actionInFlight = true;
     pauseDismissTimer();
-    const result = await call("copy_capture", { path: capturePath });
+    try {
+      const result = await call("copy_capture", { path: targetPath });
+      if (id !== notificationId) {
+        return;
+      }
+      if (!result.ok) {
+        keepOpenWithError(result.error);
+        return;
+      }
 
-    if (!result.ok) {
-      actionInFlight = false;
-      keepOpenWithError(result.error);
-      return;
+      setDetail("Copied");
+      detail.title = "Copied";
+      autoDismiss = true;
+      startDismissTimer(COPY_CONFIRM_MS);
+    } finally {
+      if (id === notificationId) {
+        actionInFlight = false;
+      }
     }
-
-    setDetail("Copied");
-    detail.title = "Copied";
-    actionInFlight = false;
-    autoDismiss = true;
-    startDismissTimer(COPY_CONFIRM_MS);
   }
 
   async function deleteCapture() {
@@ -362,17 +422,26 @@
       return;
     }
 
+    const id = notificationId;
+    const targetPath = capturePath;
     actionInFlight = true;
     pauseDismissTimer();
-    const result = await call("delete_capture", { path: capturePath });
+    try {
+      const result = await call("delete_capture", { path: targetPath });
+      if (id !== notificationId) {
+        return;
+      }
+      if (!result.ok) {
+        keepOpenWithError(result.error);
+        return;
+      }
 
-    if (!result.ok) {
-      actionInFlight = false;
-      keepOpenWithError(result.error);
-      return;
+      await dismiss(id);
+    } finally {
+      if (id === notificationId) {
+        actionInFlight = false;
+      }
     }
-
-    await dismiss();
   }
 
   function openPreview() {
@@ -391,15 +460,25 @@
     if (actionInFlight) {
       return;
     }
+    const id = notificationId;
+    const targetPath = capturePath;
     actionInFlight = true;
     pauseDismissTimer();
-    const result = await call("open_editor", { path: capturePath });
-    if (!result.ok) {
-      actionInFlight = false;
-      keepOpenWithError(result.error);
-      return;
+    try {
+      const result = await call("open_editor", { path: targetPath });
+      if (id !== notificationId) {
+        return;
+      }
+      if (!result.ok) {
+        keepOpenWithError(result.error);
+        return;
+      }
+      await dismiss(id);
+    } finally {
+      if (id === notificationId) {
+        actionInFlight = false;
+      }
     }
-    await dismiss();
   });
   openButton.addEventListener("click", () => {
     void runAndDismiss("open_path");
@@ -446,6 +525,16 @@
       if (!pointerInside && autoDismiss) {
         startDismissTimer();
       }
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    focusInside = false;
+    if (!card.matches(":hover")) {
+      pointerInside = false;
+    }
+    if (!isPaused() && autoDismiss) {
+      startDismissTimer();
     }
   });
 

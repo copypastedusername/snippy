@@ -15,6 +15,7 @@
 use crate::winreg;
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{E_POINTER, S_OK};
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, SHChangeNotify, ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME,
     ASSOCSTR_PROGID, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
@@ -41,13 +42,12 @@ const WINDOWS_11_BUILD: u32 = 22000;
 const APP_NAME: &str = "Snippy";
 const PROG_ID: &str = "Snippy.ScreenClip";
 const PROG_ID_KEY: &str = r"Software\Classes\Snippy.ScreenClip";
-const APP_KEY: &str = r"Software\Snippy";
 const CAPABILITIES_KEY: &str = r"Software\Snippy\Capabilities";
 const REGISTERED_APPLICATIONS_KEY: &str = r"Software\RegisteredApplications";
 
-/// True when the process was started from an `ms-screenclip:` link.
+/// True when the process was started from an `ms-screenclip:` link (`snippy.exe --screenclip ...`).
 pub fn is_screenclip_launch<S: AsRef<str>>(args: &[S]) -> bool {
-    args.iter().skip(1).any(|arg| arg.as_ref() == LAUNCH_FLAG)
+    args.get(1).is_some_and(|arg| arg.as_ref() == LAUNCH_FLAG)
 }
 
 /// Whether Windows takes Print Screen for its own screen capture. Then a registered Print Screen
@@ -100,10 +100,10 @@ pub fn required_schemes(build: Option<u32>) -> &'static [&'static str] {
 pub fn current_handler(scheme: &str) -> Option<(String, bool)> {
     let query = |what| {
         let scheme: Vec<u16> = scheme.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut buffer = [0_u16; 512];
+        let mut buffer = vec![0_u16; 512];
         let mut length = buffer.len() as u32;
         // SAFETY: the scheme is NUL-terminated and `length` is the buffer size in characters.
-        let result = unsafe {
+        let mut result = unsafe {
             AssocQueryStringW(
                 ASSOCF_IS_PROTOCOL,
                 what,
@@ -113,7 +113,20 @@ pub fn current_handler(scheme: &str) -> Option<(String, bool)> {
                 &mut length,
             )
         };
-        result.is_ok().then(|| {
+        if result == E_POINTER && length > 0 && length <= 32_768 {
+            buffer.resize(length as usize, 0);
+            result = unsafe {
+                AssocQueryStringW(
+                    ASSOCF_IS_PROTOCOL,
+                    what,
+                    PCWSTR(scheme.as_ptr()),
+                    PCWSTR::null(),
+                    PWSTR(buffer.as_mut_ptr()),
+                    &mut length,
+                )
+            };
+        }
+        (result == S_OK).then(|| {
             let end = buffer
                 .iter()
                 .position(|&unit| unit == 0)
@@ -164,7 +177,7 @@ pub fn register(executable: &Path) -> Result<(), String> {
 /// Removes everything `register` wrote. Missing keys are not an error.
 pub fn unregister() -> Result<(), String> {
     winreg::delete_user_value(REGISTERED_APPLICATIONS_KEY, APP_NAME)?;
-    winreg::delete_user_tree(APP_KEY)?;
+    winreg::delete_user_tree(CAPABILITIES_KEY)?;
     winreg::delete_user_tree(PROG_ID_KEY)?;
     notify_shell();
     Ok(())

@@ -2,17 +2,45 @@
 //! a window (launch hand-overs, session and display notifications).
 
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND};
+use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassExW, TranslateMessage, MSG,
-    WINDOW_EX_STYLE, WNDCLASSEXW, WNDPROC, WS_OVERLAPPED,
+    CreateWindowExW, DispatchMessageW, GetMessageW, PostMessageW, RegisterClassExW,
+    TranslateMessage, MSG, WINDOW_EX_STYLE, WM_APP, WNDCLASSEXW, WNDPROC, WS_OVERLAPPED,
 };
 
-/// Creates the window on a thread named `thread`, calls `on_created` with it on that thread, then
-/// runs its message loop; `on_closed` runs if that loop ever ends. Returns once the window exists,
-/// or why it could not be created.
+/// Message posted to request clean destruction of the hidden window on its owning thread.
+pub const WM_SHUTDOWN: u32 = WM_APP + 1;
+
+/// Keeps a handle to the hidden window so the caller can shut it down cleanly on exit.
+pub struct HiddenWindow {
+    hwnd: isize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HiddenWindow {
+    pub fn hwnd(&self) -> Option<HWND> {
+        (self.hwnd != 0).then_some(HWND(self.hwnd as *mut _))
+    }
+
+    pub fn close(mut self) {
+        if self.hwnd != 0 {
+            // SAFETY: posting our shutdown message to the window created by `spawn`.
+            let _ = unsafe {
+                PostMessageW(HWND(self.hwnd as *mut _), WM_SHUTDOWN, WPARAM(0), LPARAM(0))
+            };
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Creates the window on a thread named `thread`, calls `on_created` with it on that thread before
+/// returning, then runs its message loop; `on_closed` runs if that loop ever ends. Returns once
+/// `on_created` has finished, or why the window could not be created.
 ///
 /// It is a top-level window rather than a message-only one: message-only windows miss broadcasts
 /// such as `WM_DISPLAYCHANGE`, and other processes cannot find them by class and title.
@@ -23,14 +51,14 @@ pub fn spawn(
     procedure: WNDPROC,
     on_created: impl FnOnce(HWND) + Send + 'static,
     on_closed: impl FnOnce(HWND) + Send + 'static,
-) -> Result<(), String> {
+) -> Result<HiddenWindow, String> {
     let (created, outcome) = mpsc::channel();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name(thread.to_owned())
         .spawn(move || match create(class, title, procedure) {
             Ok(window) => {
-                let _ = created.send(Ok(()));
                 on_created(window);
+                let _ = created.send(Ok(window.0 as isize));
                 run_message_loop();
                 on_closed(window);
             }
@@ -39,9 +67,13 @@ pub fn spawn(
             }
         })
         .map_err(|error| format!("Could not start the {thread} thread: {error}"))?;
-    outcome
+    let hwnd = outcome
         .recv()
-        .map_err(|_| format!("The {thread} thread stopped before creating its window"))?
+        .map_err(|_| format!("The {thread} thread stopped before creating its window"))??;
+    Ok(HiddenWindow {
+        hwnd,
+        thread: Some(handle),
+    })
 }
 
 fn create(class: &str, title: &str, procedure: WNDPROC) -> Result<HWND, String> {

@@ -41,8 +41,25 @@ pub enum LogonTask {
     },
 }
 
+/// Resolves `%SystemRoot%\System32\schtasks.exe` directly so a planted binary next to the portable
+/// exe is never executed (especially under UAC elevation).
+fn schtasks_path() -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = [0_u16; 260];
+    // SAFETY: buffer and its length match; GetSystemDirectoryW writes at most buffer.len() units.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err("Could not locate the Windows System32 directory".to_owned());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])).join("schtasks.exe"))
+}
+
 fn schtasks(args: &[&str]) -> Result<std::process::Output, String> {
-    std::process::Command::new("schtasks")
+    let exe = schtasks_path()?;
+    std::process::Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -65,7 +82,12 @@ pub fn is_autostart_enabled() -> bool {
 /// The program the user's `Run` value starts, if Snippy set one.
 fn run_entry() -> Option<PathBuf> {
     let command = winreg::read_user_string(RUN_KEY, RUN_VALUE)?;
-    let program = command.trim().trim_matches('"');
+    let trimmed = command.trim();
+    let program = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
     (!program.is_empty()).then(|| PathBuf::from(program))
 }
 
@@ -164,15 +186,13 @@ pub fn follow_privilege_setting(
 }
 
 /// Both paths name the same file (resolving case, `..`, links and short names). A task program
-/// that no longer exists is simply another file.
+/// on a missing or disconnected drive is simply another file.
 fn is_same_file(program: &Path, current: &Path) -> Result<bool, String> {
-    let program = match std::fs::canonicalize(program) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(format!("Could not resolve {}: {error}", program.display())),
-    };
     let current = std::fs::canonicalize(current)
         .map_err(|error| format!("Could not resolve this exe: {error}"))?;
+    let Ok(program) = std::fs::canonicalize(program) else {
+        return Ok(false);
+    };
     Ok(program == current)
 }
 
@@ -199,7 +219,8 @@ pub fn set_enabled(enabled: bool, elevated: bool) -> Result<(), String> {
 }
 
 /// Registers the logon task; when Windows refuses it (a policy, or no administrator to approve an
-/// elevated one), falls back to the `Run` entry. Only one of the two is left in place.
+/// elevated one), falls back to the `Run` entry only when no scheduled task already exists. Only
+/// one of the two is left in place.
 fn enable(elevated: bool) -> Result<(), String> {
     let elevated = elevated && elevation::can_run_as_administrator();
     match enable_autostart(elevated) {
@@ -210,6 +231,10 @@ fn enable(elevated: bool) -> Result<(), String> {
             Ok(())
         }
         Err(task_error) => {
+            // Never leave both an existing scheduled task and a Run entry active on logon.
+            if matches!(logon_task(), Ok(task) if task != LogonTask::Missing) {
+                return Err(task_error);
+            }
             log::warn!("{task_error}; starting with Windows through the Run entry instead");
             set_run_entry(&current_exe()?).map_err(|run_error| {
                 format!("Snippy could not start with Windows: {task_error}. {run_error}")
@@ -219,13 +244,17 @@ fn enable(elevated: bool) -> Result<(), String> {
 }
 
 fn enable_autostart(elevated: bool) -> Result<(), String> {
+    let existing_elevated = matches!(
+        logon_task(),
+        Ok(LogonTask::ThisExe { elevated: true, .. } | LogonTask::OtherExe { elevated: true })
+    );
     let definition = task_definition(&current_exe()?, elevated)?;
     // Kept open read-only (and so locked against writes) until schtasks has read it: an elevated
     // schtasks must not read a definition another process could swap in between.
     let (file, _lock) = write_definition(&definition)?;
     let file_argument = file.to_string_lossy().into_owned();
 
-    let result = create_task(&file_argument, elevated);
+    let result = create_task(&file_argument, elevated || existing_elevated);
     drop(_lock);
     let _ = std::fs::remove_file(&file);
     result?;
@@ -244,7 +273,8 @@ fn disable_autostart() -> Result<(), String> {
         return Ok(());
     }
     // Deleting a highest-run-level task needs elevation too.
-    elevation::run_elevated_and_wait("schtasks.exe", &arguments)?;
+    let schtasks_exe = schtasks_path()?;
+    elevation::run_elevated_and_wait(&schtasks_exe.to_string_lossy(), &arguments)?;
     if logon_task()? == LogonTask::Missing {
         Ok(())
     } else {
@@ -252,21 +282,21 @@ fn disable_autostart() -> Result<(), String> {
     }
 }
 
-fn create_task(definition_path: &str, elevated: bool) -> Result<(), String> {
+fn create_task(definition_path: &str, needs_elevation: bool) -> Result<(), String> {
     let arguments = ["/Create", "/TN", TASK_NAME, "/XML", definition_path, "/F"];
     let output = schtasks(&arguments)?;
     if output.status.success() {
         return Ok(());
     }
-    if !elevated {
+    if !needs_elevation {
         return Err(format!(
             "Windows did not register the logon task: {}",
             message_of(&output)
         ));
     }
-    // Registering a task that runs with the highest privileges requires elevation; ask for it once
-    // here so that every later start can go through the task without a prompt.
-    elevation::run_elevated_and_wait("schtasks.exe", &arguments)
+    // Registering or replacing a task that runs with the highest privileges requires elevation.
+    let schtasks_exe = schtasks_path()?;
+    elevation::run_elevated_and_wait(&schtasks_exe.to_string_lossy(), &arguments)
         .map_err(|error| format!("{error} (schtasks said: {})", message_of(&output)))
 }
 
@@ -336,19 +366,29 @@ fn write_definition(definition: &str) -> Result<(PathBuf, std::fs::File), String
         .share_mode(FILE_SHARE_READ)
         .open(&path)
         .map_err(|error| format!("Failed to create {}: {error}", path.display()))?;
-    file.write_all(&bytes)
-        .and_then(|()| file.flush())
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("Failed to write {}: {error}", path.display()));
+    }
     drop(file);
-    let mut locked = std::fs::OpenOptions::new()
+    let mut locked = match std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(&path)
-        .map_err(|error| format!("Failed to reopen {}: {error}", path.display()))?;
+    {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Failed to reopen {}: {error}", path.display()));
+        }
+    };
     let mut written = Vec::with_capacity(bytes.len());
-    locked
-        .read_to_end(&mut written)
-        .map_err(|error| format!("Failed to read back {}: {error}", path.display()))?;
+    if let Err(error) = locked.read_to_end(&mut written) {
+        drop(locked);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("Failed to read back {}: {error}", path.display()));
+    }
     if written != bytes {
         drop(locked);
         let _ = std::fs::remove_file(&path);
@@ -357,23 +397,68 @@ fn write_definition(definition: &str) -> Result<(PathBuf, std::fs::File), String
     Ok((path, locked))
 }
 
+/// The current Windows account's SID string (works on local, Microsoft and Entra ID accounts,
+/// independent of environment variables).
+fn current_user_sid() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    // SAFETY: token handle is closed below; buffer is sized from GetTokenInformation.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0_u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0_u64; (needed as usize).div_ceil(8)];
+        let queried = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        queried.ok()?;
+        let user = &*(buffer.as_ptr().cast::<TOKEN_USER>());
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let sid = text.to_string().ok();
+        let _ = LocalFree(HLOCAL(text.0.cast()));
+        sid
+    }
+}
+
 fn task_definition(executable: &Path, elevated: bool) -> Result<String, String> {
     let run_level = if elevated {
         "HighestAvailable"
     } else {
         "LeastPrivilege"
     };
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
-    let principal = if domain.is_empty() || user.is_empty() {
-        user.clone()
-    } else {
-        format!("{domain}\\{user}")
-    };
+    let principal = current_user_sid().unwrap_or_else(|| {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+        if domain.is_empty() || user.is_empty() {
+            user
+        } else {
+            format!("{domain}\\{user}")
+        }
+    });
     if principal.is_empty() {
         return Err("Could not determine the current Windows account".to_owned());
     }
-    let command = escape_xml(&executable.to_string_lossy());
+    let raw_command = executable.to_string_lossy();
+    let command = if raw_command.contains(' ') {
+        escape_xml(&format!("\"{raw_command}\""))
+    } else {
+        escape_xml(&raw_command)
+    };
     let working_directory = executable
         .parent()
         .map(|parent| escape_xml(&parent.to_string_lossy()))
@@ -381,7 +466,9 @@ fn task_definition(executable: &Path, elevated: bool) -> Result<String, String> 
     let principal = escape_xml(&principal);
 
     // `ExecutionTimeLimit` of zero keeps Windows from killing a long-running tray app after the
-    // schtasks default of 72 hours; `IgnoreNew` keeps the logon trigger from stacking instances.
+    // schtasks default of 72 hours; `Parallel` lets `run_elevated_task_for_this_exe` start a fresh
+    // copy even if Task Scheduler still marks a recently closed run as active (`instances.rs`
+    // enforces single-instance).
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -403,7 +490,7 @@ fn task_definition(executable: &Path, elevated: bool) -> Result<String, String> 
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>

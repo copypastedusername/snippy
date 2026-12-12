@@ -137,11 +137,17 @@ function openContextMenu(anchorEvent, items, onError) {
   menuElement.style.left = `${left}px`;
   menuElement.style.top = `${top}px`;
   menuElement.style.transformOrigin = `${flipX ? 'right' : 'left'} ${flipY ? 'bottom' : 'top'}`;
-  menuElement.style.setProperty('--context-menu-scale-x', String(Math.max(0, menuRect.width - 4) / menuRect.width));
-  menuElement.style.setProperty('--context-menu-scale-y', String(Math.max(0, menuRect.height - 4) / menuRect.height));
+  menuElement.style.setProperty(
+    '--context-menu-scale-x',
+    String(menuRect.width > 0 ? Math.max(0, menuRect.width - 4) / menuRect.width : 1),
+  );
+  menuElement.style.setProperty(
+    '--context-menu-scale-y',
+    String(menuRect.height > 0 ? Math.max(0, menuRect.height - 4) / menuRect.height : 1),
+  );
   void menuElement.offsetWidth;
   menuElement.classList.add('is-open');
-  contextMenuState.buttons[0].focus({ preventScroll: true });
+  contextMenuState.buttons[0]?.focus({ preventScroll: true });
 }
 
 function handleMenuKeydown(event) {
@@ -167,6 +173,12 @@ function handleMenuKeydown(event) {
     return;
   }
 
+  if (event.key === 'Tab') {
+    event.preventDefault();
+    closeContextMenu(true);
+    return;
+  }
+
   if (event.key === 'Escape') {
     event.preventDefault();
     event.stopPropagation();
@@ -177,7 +189,12 @@ function handleMenuKeydown(event) {
 document.addEventListener('pointerdown', (event) => {
   if (!menuElement.hidden && !menuElement.contains(event.target)) closeContextMenu(false);
 }, true);
-document.addEventListener('scroll', () => closeContextMenu(false), true);
+document.addEventListener('scroll', (event) => {
+  if (!menuElement.hidden && !menuElement.contains(event.target)) closeContextMenu(false);
+}, true);
+document.addEventListener('focusin', (event) => {
+  if (!menuElement.hidden && !menuElement.contains(event.target)) closeContextMenu(false);
+}, true);
 window.addEventListener('blur', () => closeContextMenu(false));
 window.addEventListener('resize', () => closeContextMenu(false));
 menuElement.addEventListener('keydown', handleMenuKeydown);

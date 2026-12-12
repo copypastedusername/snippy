@@ -7,11 +7,63 @@
 
 use crate::capture::CaptureResult;
 use crate::{winreg, AppState};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+use windows::UI::Notifications::{
+    NotificationSetting, ToastNotification, ToastNotificationManager,
+};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+struct WinRtGuard {
+    uninitialize: bool,
+    _same_thread: PhantomData<*const ()>,
+}
+
+impl WinRtGuard {
+    fn enter() -> Self {
+        static MTA_ANCHOR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        MTA_ANCHOR.get_or_init(|| {
+            // SAFETY: keeps the process-wide MTA alive while individual worker threads leave it.
+            let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+        });
+        // SAFETY: paired with RoUninitialize on Drop when S_OK or S_FALSE is returned.
+        let result = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        Self {
+            uninitialize: result
+                .map(|()| true)
+                .or_else(|e| {
+                    if e.code() == RPC_E_CHANGED_MODE {
+                        Ok(false)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .unwrap_or(false),
+            _same_thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for WinRtGuard {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: matches RoInitialize on this thread.
+            unsafe { RoUninitialize() };
+        }
+    }
+}
+
+/// Associates this process with `APP_ID` so Windows 10 routes unpackaged toasts consistently.
+pub fn set_process_app_id() {
+    let id: Vec<u16> = APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `id` is NUL-terminated.
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr())) };
+}
 
 pub const APP_ID: &str = "com.snippy.tool";
 const SCHEME: &str = "snippy";
@@ -79,10 +131,7 @@ pub fn show_capture(result: &CaptureResult) -> Result<(), String> {
         ));
         hero = format!(
             r#"<image placement="hero" src="{}"/>"#,
-            xml(&format!(
-                "file:///{}",
-                path.to_string_lossy().replace('\\', "/")
-            ))
+            xml(&file_uri(path))
         );
     }
     show(&format!(
@@ -120,15 +169,48 @@ fn show_failure_titled(title: &str, error: &str) -> Result<(), String> {
 }
 
 fn show(content: &str) -> Result<(), String> {
+    let _winrt = WinRtGuard::enter();
     let document = XmlDocument::new().map_err(|e| e.message().to_string())?;
     document
         .LoadXml(&HSTRING::from(content))
         .map_err(|e| format!("Invalid notification: {}", e.message()))?;
     let toast = ToastNotification::CreateToastNotification(&document)
         .map_err(|e| e.message().to_string())?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))
-        .and_then(|notifier| notifier.Show(&toast))
-        .map_err(|e| format!("Windows refused the notification: {}", e.message()))
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))
+        .map_err(|e| format!("Windows refused the notification: {}", e.message()))?;
+    if let Ok(setting) = notifier.Setting() {
+        if setting != NotificationSetting::Enabled {
+            return Err("Windows notifications are disabled for Snippy".to_owned());
+        }
+    }
+    let shown = notifier
+        .Show(&toast)
+        .map_err(|e| format!("Windows refused the notification: {}", e.message()));
+    shown
+}
+
+/// Builds a RFC 8089 `file:` URI for local and UNC Windows paths, escaping `#`, `?`, `%`, spaces
+/// and non-ASCII bytes so WinRT toast hero images load reliably.
+fn file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let (prefix, rest) = if let Some(unc) = raw.strip_prefix(r"\\") {
+        ("file://", unc)
+    } else {
+        ("file:///", raw.as_ref())
+    };
+    let mut uri = String::from(prefix);
+    for (index, segment) in rest.split(['\\', '/']).enumerate() {
+        if index > 0 {
+            uri.push('/');
+        }
+        // Keep Windows drive colon (`C:`) unencoded in the first segment of a local path.
+        if index == 0 && prefix == "file:///" && segment.len() == 2 && segment.ends_with(':') {
+            uri.push_str(segment);
+        } else {
+            uri.push_str(&percent_encode(segment));
+        }
+    }
+    uri
 }
 
 /// What a `snippy://` link asks for.
@@ -141,14 +223,17 @@ pub enum LinkAction {
     Update,
 }
 
-/// Finds a `snippy://` link among the launch arguments.
+/// Finds a `snippy://` link in the first launch argument (case-insensitive scheme).
 pub fn parse_link<S: AsRef<str>>(args: &[S]) -> Option<LinkAction> {
-    let link = args
-        .iter()
-        .skip(1)
-        .map(AsRef::as_ref)
-        .find(|arg| arg.starts_with(&format!("{SCHEME}://")))?;
-    let rest = &link[SCHEME.len() + 3..];
+    let link = args.get(1).map(AsRef::as_ref)?;
+    let prefix_len = SCHEME.len() + 3;
+    if link.len() < prefix_len
+        || !link[..SCHEME.len()].eq_ignore_ascii_case(SCHEME)
+        || &link[SCHEME.len()..prefix_len] != "://"
+    {
+        return None;
+    }
+    let rest = &link[prefix_len..];
     let (verb, query) = rest.split_once('?').unwrap_or((rest, ""));
     let path = query
         .split('&')
@@ -156,7 +241,7 @@ pub fn parse_link<S: AsRef<str>>(args: &[S]) -> Option<LinkAction> {
         .map(percent_decode)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    match verb.trim_end_matches('/') {
+    match verb.trim_end_matches('/').to_ascii_lowercase().as_str() {
         "edit" => Some(LinkAction::Edit(path)),
         "reveal" => path.map(LinkAction::Reveal),
         "update" => Some(LinkAction::Update),
@@ -164,35 +249,54 @@ pub fn parse_link<S: AsRef<str>>(args: &[S]) -> Option<LinkAction> {
     }
 }
 
-/// Carries out a link. Paths are re-validated: anything outside the output folder is refused.
-pub fn handle_link(app: &tauri::AppHandle, action: LinkAction) {
-    let result = match action {
-        LinkAction::Edit(path) => crate::editor::open(app, path.as_deref()),
-        LinkAction::Reveal(path) => app
-            .state::<AppState>()
-            .config()
-            .and_then(|config| crate::storage::resolve_capture(&path, &config.output.directory))
-            .and_then(|path| crate::storage::reveal(&path)),
-        LinkAction::Update => {
-            // The link only asks to install the latest release, which is verified as usual.
-            let app = app.clone();
-            std::thread::spawn(move || match crate::updater::install(&app) {
-                Ok(()) => {}
-                // A second click while the first install runs: that one reports for both.
-                Err(error) if error == crate::updater::ALREADY_INSTALLING => {}
-                Err(error) => {
-                    log::warn!("Update failed: {error}");
-                    if let Err(error) = show_failure_titled("Update failed", &error) {
-                        log::warn!("Could not report the failed update: {error}");
+/// Carries out a link off the UI thread. Paths are re-validated: anything outside the output
+/// folder is refused. On a cold launch, if the link cannot be fulfilled (for example an expired
+/// "Edit" toast for an unsaved snip), falls back to showing the main window so Snippy is not left
+/// hidden without feedback.
+pub fn handle_link(app: &tauri::AppHandle, action: LinkAction, cold_launch: bool) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = match action {
+            LinkAction::Edit(path) => crate::editor::open(&app, path.as_deref()),
+            LinkAction::Reveal(path) => app
+                .state::<AppState>()
+                .config()
+                .and_then(|config| crate::storage::resolve_capture(&path, &config.output.directory))
+                .and_then(|path| crate::storage::reveal(&path)),
+            LinkAction::Update => {
+                // Only install when automatic update checks are enabled, or an update was already
+                // discovered in this session, so an unauthenticated WM_COPYDATA cannot trigger an
+                // unsolicited update while checks are turned off.
+                let allowed = app
+                    .state::<AppState>()
+                    .config()
+                    .map(|config| config.behavior.check_updates)
+                    .unwrap_or(false)
+                    || crate::updater::offered_version().is_some();
+                if !allowed {
+                    log::info!("Ignored snippy://update while update checks are turned off");
+                    return;
+                }
+                match crate::updater::install(&app) {
+                    Ok(()) => {}
+                    Err(error) if error == crate::updater::ALREADY_INSTALLING => {}
+                    Err(error) => {
+                        log::warn!("Update failed: {error}");
+                        if let Err(error) = show_failure_titled("Update failed", &error) {
+                            log::warn!("Could not report the failed update: {error}");
+                        }
                     }
                 }
-            });
-            Ok(())
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            log::warn!("Could not follow the notification link: {error}");
+            if cold_launch {
+                let _ = crate::overlay::show_main(&app);
+            }
         }
-    };
-    if let Err(error) = result {
-        log::warn!("Could not follow the notification link: {error}");
-    }
+    });
 }
 
 fn link(verb: &str, path: Option<&Path>) -> String {

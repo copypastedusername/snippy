@@ -2,10 +2,9 @@
 
 use crate::config::{CaptureMode, Config, Hotkeys};
 use crate::{autostart, capture, commands, overlay, AppState};
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, Wry};
+use tauri::{Emitter, Manager, Wry};
 
 const MODES: [(CaptureMode, &str); 4] = [
     (CaptureMode::Rectangle, "Rectangular snip"),
@@ -15,6 +14,7 @@ const MODES: [(CaptureMode, &str); 4] = [
 ];
 
 /// Menu items whose text or state follows the configuration.
+#[derive(Clone)]
 pub struct TrayHandles {
     modes: Vec<(CaptureMode, MenuItem<Wry>)>,
     autostart: CheckMenuItem<Wry>,
@@ -22,7 +22,7 @@ pub struct TrayHandles {
     /// "Update to Snippy X", at the top of the menu while an update is waiting.
     update: MenuItem<Wry>,
     update_separator: PredefinedMenuItem<Wry>,
-    update_shown: AtomicBool,
+    update_shown: bool,
 }
 
 pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -104,19 +104,18 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         menu,
         update,
         update_separator,
-        update_shown: AtomicBool::new(false),
+        update_shown: false,
     });
     Ok(())
 }
 
-fn with_handles(app: &tauri::AppHandle, update: impl FnOnce(&TrayHandles)) {
+fn clone_handles(app: &tauri::AppHandle) -> Option<TrayHandles> {
     match crate::lock(&app.state::<AppState>().tray, "tray") {
-        Ok(tray) => {
-            if let Some(handles) = tray.as_ref() {
-                update(handles);
-            }
+        Ok(tray) => tray.clone(),
+        Err(error) => {
+            log::warn!("{error}");
+            None
         }
-        Err(error) => log::warn!("{error}"),
     }
 }
 
@@ -125,51 +124,85 @@ pub fn refresh_hotkeys(app: &tauri::AppHandle) {
     let Ok(config) = app.state::<AppState>().config() else {
         return;
     };
-    with_handles(app, |handles| {
-        for ((mode, item), (_, label)) in handles.modes.iter().zip(MODES) {
-            let text = shortcut_label(label, shown_binding(&config, *mode));
-            if let Err(error) = item.set_text(text) {
-                log::warn!("Could not update the tray menu: {error}");
-            }
+    let Some(handles) = clone_handles(app) else {
+        return;
+    };
+    for ((mode, item), (_, label)) in handles.modes.iter().zip(MODES) {
+        let text = shortcut_label(label, shown_binding(&config, *mode));
+        if let Err(error) = item.set_text(text) {
+            log::warn!("Could not update the tray menu: {error}");
         }
-    });
+    }
 }
 
 /// Shows "Update to Snippy X" at the top of the menu while `version` is offered, so an update
 /// whose pop-up was missed stays one click away; removes it otherwise.
 pub fn refresh_update(app: &tauri::AppHandle, version: Option<String>) {
-    with_handles(app, |handles| {
-        let result = match version {
-            Some(version) => handles
+    // Serialise concurrent background/manual checks without holding `AppState.tray` across menu IPC.
+    static UPDATE_MENU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = UPDATE_MENU_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(handles) = clone_handles(app) else {
+        return;
+    };
+    match version {
+        Some(version) => {
+            if let Err(error) = handles
                 .update
                 .set_text(format!("Update to Snippy {version}"))
-                .and_then(|()| {
-                    if handles.update_shown.swap(true, Ordering::AcqRel) {
-                        return Ok(());
-                    }
-                    handles.menu.insert(&handles.update, 0)?;
-                    handles.menu.insert(&handles.update_separator, 1)
-                }),
-            None if handles.update_shown.swap(false, Ordering::AcqRel) => handles
+            {
+                log::warn!("Could not update the tray menu: {error}");
+                return;
+            }
+            if handles.update_shown {
+                return;
+            }
+            if let Err(error) = handles.menu.insert(&handles.update, 0) {
+                log::warn!("Could not update the tray menu: {error}");
+                return;
+            }
+            if let Err(error) = handles.menu.insert(&handles.update_separator, 1) {
+                let _ = handles.menu.remove(&handles.update);
+                log::warn!("Could not update the tray menu: {error}");
+                return;
+            }
+            if let Ok(mut guard) = crate::lock(&app.state::<AppState>().tray, "tray") {
+                if let Some(state) = guard.as_mut() {
+                    state.update_shown = true;
+                }
+            }
+        }
+        None if handles.update_shown => {
+            let removed = handles
                 .menu
                 .remove(&handles.update)
-                .and_then(|()| handles.menu.remove(&handles.update_separator)),
-            None => Ok(()),
-        };
-        if let Err(error) = result {
-            log::warn!("Could not update the tray menu: {error}");
+                .and_then(|()| handles.menu.remove(&handles.update_separator));
+            match removed {
+                Ok(()) => {
+                    if let Ok(mut guard) = crate::lock(&app.state::<AppState>().tray, "tray") {
+                        if let Some(state) = guard.as_mut() {
+                            state.update_shown = false;
+                        }
+                    }
+                }
+                Err(error) => log::warn!("Could not update the tray menu: {error}"),
+            }
         }
-    });
+        None => {}
+    }
 }
 
 /// Re-reads the logon task (a `schtasks` call) and updates the check mark.
 pub fn refresh_autostart(app: &tauri::AppHandle) {
     let enabled = autostart::is_autostart_enabled();
-    with_handles(app, |handles| {
-        if let Err(error) = handles.autostart.set_checked(enabled) {
-            log::warn!("Could not update the autostart menu state: {error}");
-        }
-    });
+    let Some(handles) = clone_handles(app) else {
+        return;
+    };
+    if let Err(error) = handles.autostart.set_checked(enabled) {
+        log::warn!("Could not update the autostart menu state: {error}");
+    }
+    let _ = app.emit("autostart-changed", enabled);
 }
 
 fn on_menu(app: &tauri::AppHandle, id: &str) {
@@ -179,12 +212,16 @@ fn on_menu(app: &tauri::AppHandle, id: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 // On success Snippy restarts on the new version.
-                if let Err(error) = crate::updater::install(&app) {
-                    log::warn!("The update from the tray was not installed: {error}");
-                    crate::elevation::show_error(
-                        "Snippy",
-                        &format!("The update was not installed: {error}"),
-                    );
+                match crate::updater::install(&app) {
+                    Ok(()) => {}
+                    Err(error) if error == crate::updater::ALREADY_INSTALLING => {}
+                    Err(error) => {
+                        log::warn!("The update from the tray was not installed: {error}");
+                        crate::elevation::show_error(
+                            "Snippy",
+                            &format!("The update was not installed: {error}"),
+                        );
+                    }
                 }
             });
         }

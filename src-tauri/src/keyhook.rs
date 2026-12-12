@@ -21,7 +21,7 @@
 //! runs without elevation.
 
 use crate::winreg;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -34,7 +34,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RSHIFT, VK_RWIN,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer,
@@ -62,6 +62,10 @@ const DISABLED_HOTKEYS_VALUE: &str = "DisabledHotkeys";
 const S_UP: u8 = 0;
 const S_PASSED: u8 = 1;
 const S_SWALLOWED: u8 = 2;
+/// `KBDLLHOOKSTRUCT.time` of the last swallowed S event, used to expire a stuck `S_SWALLOWED`
+/// state if the key-up was missed (e.g. UAC, Win+L, or focus moving to an elevated window).
+static LAST_SWALLOWED_MS: AtomicU32 = AtomicU32::new(0);
+const SWALLOWED_EXPIRE_MS: u32 = 1000;
 
 struct Worker {
     thread_id: u32,
@@ -238,13 +242,21 @@ fn run(started: &Sender<Result<u32, String>>) {
         .to_owned(),
     ));
     let _ = started.send(Ok(thread));
-    // SAFETY: a thread timer without a window posts WM_TIMER to this thread's queue.
-    let timer = unsafe { SetTimer(None, 0, REFRESH_MS, None) };
-    if timer == 0 {
-        note(Note::Text(
-            "No timer for the Win+Shift+S hook; a hook Windows drops is not put back".to_owned(),
-        ));
-    }
+    // Only run the 2 s refresh timer while using the hook; once Win+Shift+S is held as an ordinary
+    // hotkey, there is no hook to refresh.
+    let mut timer = if hotkey {
+        0
+    } else {
+        // SAFETY: a thread timer without a window posts WM_TIMER to this thread's queue.
+        let id = unsafe { SetTimer(None, 0, REFRESH_MS, None) };
+        if id == 0 {
+            note(Note::Text(
+                "No timer for the Win+Shift+S hook; a hook Windows drops is not put back"
+                    .to_owned(),
+            ));
+        }
+        id
+    };
     let mut last_refresh = now_ms();
 
     loop {
@@ -279,6 +291,11 @@ fn run(started: &Sender<Result<u32, String>>) {
                     if let Some(unneeded) = hook.take() {
                         remove(unneeded);
                     }
+                    if timer != 0 {
+                        // SAFETY: `timer` was created on this thread above.
+                        let _ = unsafe { KillTimer(None, timer) };
+                        timer = 0;
+                    }
                 } else {
                     refresh(&mut hook);
                 }
@@ -288,7 +305,9 @@ fn run(started: &Sender<Result<u32, String>>) {
     }
     // SAFETY: the timer and the hotkey belong to this thread and are released once.
     unsafe {
-        let _ = KillTimer(None, timer);
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
         if hotkey {
             let _ = UnregisterHotKey(None, HOTKEY_ID);
         }
@@ -329,6 +348,8 @@ fn refresh(hook: &mut Option<HHOOK>) {
 fn remove(hook: HHOOK) {
     // SAFETY: the hook was installed by this thread and is removed once.
     if let Err(error) = unsafe { UnhookWindowsHookEx(hook) } {
+        // Windows evicted the hook, so any S key-up while it was gone was missed.
+        S_STATE.store(S_UP, Ordering::Release);
         note(Note::Text(format!(
             "Windows had already dropped the Win+Shift+S hook: {}",
             error.message()
@@ -368,11 +389,10 @@ pub fn set_windows_hotkey_off(off: bool) -> Result<(), String> {
     let _writing = WRITING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let current =
-        winreg::read_user_string(EXPLORER_ADVANCED_KEY, DISABLED_HOTKEYS_VALUE).unwrap_or_default();
+    let current = winreg::try_read_user_string(EXPLORER_ADVANCED_KEY, DISABLED_HOTKEYS_VALUE)?
+        .unwrap_or_default();
     let letters = with_letter(&current, 'S', off);
-    // Turning it back on always writes, so a value that could not be read is still cleared.
-    if off && letters == current {
+    if letters == current {
         return Ok(());
     }
     if letters.is_empty() {
@@ -452,7 +472,7 @@ fn is_held(key: VIRTUAL_KEY) -> bool {
 fn held_modifiers() -> Modifiers {
     Modifiers {
         win: is_held(VK_LWIN) || is_held(VK_RWIN),
-        shift: is_held(VK_LSHIFT) || is_held(VK_RSHIFT),
+        shift: is_held(VK_SHIFT) || is_held(VK_LSHIFT) || is_held(VK_RSHIFT),
         ctrl: is_held(VK_CONTROL),
         alt: is_held(VK_MENU),
     }
@@ -489,15 +509,37 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let ours = event.dwExtraInfo == SNIPPY_INPUT;
         let held = if event.vkCode == VK_S && down && !ours {
-            held_modifiers()
+            // Recover from a missed key-up (elevated focus, UAC, Win+L):
+            // - If `S_PASSED` but Windows reports S is currently up, the previous release was missed.
+            // - If `S_SWALLOWED` and it has been longer than any key-repeat interval, or Win+Shift
+            //   are no longer held, the swallowed release was missed.
+            let state = S_STATE.load(Ordering::Acquire);
+            let modifiers = held_modifiers();
+            if state == S_PASSED && !is_held(VIRTUAL_KEY(VK_S as u16)) {
+                S_STATE.store(S_UP, Ordering::Release);
+            } else if state == S_SWALLOWED {
+                let elapsed = event
+                    .time
+                    .wrapping_sub(LAST_SWALLOWED_MS.load(Ordering::Acquire));
+                if elapsed > SWALLOWED_EXPIRE_MS || !(modifiers.win && modifiers.shift) {
+                    S_STATE.store(S_UP, Ordering::Release);
+                }
+            }
+            modifiers
         } else {
             Modifiers::default()
         };
         let action = decide(event.vkCode, down, ours, held, &S_STATE);
         match action {
             Action::PassOn => {}
-            Action::Swallow => return LRESULT(1),
+            Action::Swallow => {
+                if down {
+                    LAST_SWALLOWED_MS.store(event.time, Ordering::Release);
+                }
+                return LRESULT(1);
+            }
             Action::Snip => {
+                LAST_SWALLOWED_MS.store(event.time, Ordering::Release);
                 mask_start_menu();
                 note(Note::Snip);
                 return LRESULT(1);

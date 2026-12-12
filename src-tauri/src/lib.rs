@@ -53,6 +53,8 @@ pub struct AppState {
     pub session: Mutex<Option<CaptureSession>>,
     pub recents: Mutex<RecentCaptureCache>,
     pub config: RwLock<Config>,
+    /// Serialises config apply (registry + disk + in-memory) so rapid toggles never interleave.
+    pub config_apply: Mutex<()>,
     /// Set while a snip is in progress; a second hotkey press is ignored until it clears.
     pub capturing: AtomicBool,
     /// Serialises global-shortcut unregister/register sequences.
@@ -74,6 +76,7 @@ impl AppState {
             session: Mutex::new(None),
             recents: Mutex::new(RecentCaptureCache::default()),
             config: RwLock::new(config),
+            config_apply: Mutex::new(()),
             capturing: AtomicBool::new(false),
             shortcuts: Mutex::new(()),
             tray: Mutex::new(None),
@@ -196,6 +199,7 @@ fn webview_runtime_available() -> bool {
                 .to_owned()
         }
     };
+    instances::release();
     if elevation::ask_yes_no("Snippy", &text) {
         if let Err(error) = storage::open(std::path::Path::new(WEBVIEW2_DOWNLOAD_PAGE)) {
             elevation::show_error("Snippy", &error);
@@ -204,12 +208,14 @@ fn webview_runtime_available() -> bool {
     false
 }
 
-/// A second `snippy.exe` start was forwarded here: Win+Shift+S snips, anything else shows the window.
+/// A second `snippy.exe` start was forwarded here: Win+Shift+S snips, a `snippy://` link runs
+/// its action, anything else shows the window. `--screenclip` is checked first so an embedded
+/// quote in an `ms-screenclip:` URL cannot smuggle a `snippy://` action.
 pub(crate) fn on_second_launch(app: &tauri::AppHandle, args: &[String]) {
-    if let Some(action) = notify::parse_link(args) {
-        notify::handle_link(app, action);
-    } else if screenclip::is_screenclip_launch(args) {
+    if screenclip::is_screenclip_launch(args) {
         start_default_snip(app);
+    } else if let Some(action) = notify::parse_link(args) {
+        notify::handle_link(app, action, false);
     } else if let Err(error) = overlay::show_main(app) {
         log::warn!("Could not show the main window for the second instance: {error}");
     }
@@ -262,6 +268,7 @@ pub fn run() {
     // The crash hook first, then the startup trace (startup.log, and a console with --debug), so
     // even a start that shows nothing leaves a record of how far it got.
     crash::install();
+    notify::set_process_app_id();
     trace::init(&args);
     trace::environment_report();
     // After a self-update, wait for the old instance to exit before claiming the session; the
@@ -291,15 +298,28 @@ pub fn run() {
     });
     // A link launch (Win+Shift+S, a notification button) carries a request that a relaunch
     // through the logon task would drop, so it is handled at the current integrity.
-    let screenclip_launch =
-        screenclip::is_screenclip_launch(&args) || notify::parse_link(&args).is_some();
-    // Handing a Win+Shift+S launch over to an elevated instance would lose the request (the
-    // logon task takes no arguments), so such a launch snips at normal integrity instead.
-    if !screenclip_launch && elevation::hand_over_if_configured(&initial_config) {
-        trace::step("handed over to an elevated instance; this process exits");
-        return;
+    let is_screenclip = screenclip::is_screenclip_launch(&args);
+    let link_action = if is_screenclip {
+        None
+    } else {
+        notify::parse_link(&args)
+    };
+    let screenclip_launch = is_screenclip || link_action.is_some();
+    // Release the session mutex before handing over to an elevated copy or showing a blocking
+    // WebView2 prompt, so the elevated child (or a later launch) is never stalled for 30 s.
+    if !screenclip_launch && elevation::should_hand_over(&initial_config) {
+        instances::release();
+        if elevation::hand_over_if_configured(&initial_config) {
+            trace::step("handed over to an elevated instance; this process exits");
+            return;
+        }
+        // User declined UAC or launch failed: re-claim the session and continue unelevated.
+        if let instances::Outcome::Exit = instances::claim(&args, predecessor) {
+            return;
+        }
     }
     if !webview_runtime_available() {
+        instances::release();
         return;
     }
     crash::watch_startup();
@@ -360,17 +380,18 @@ pub fn run() {
             instances::ready(app.handle());
             shortcuts::register(app.handle());
             trace::step("setup: hotkeys registered");
-            refresh_screenclip_registration(&config);
-            std::thread::spawn(|| {
+            let reg_config = config.clone();
+            std::thread::spawn(move || {
+                refresh_screenclip_registration(&reg_config);
                 if let Err(error) = autostart::repair_task_path() {
                     log::warn!("Could not check the logon task: {error}");
                 }
             });
             updater::start_background_checks(app.handle());
-            if let Some(action) = notify::parse_link(&args) {
-                notify::handle_link(app.handle(), action);
-            } else if screenclip_launch {
+            if is_screenclip {
                 start_default_snip(app.handle());
+            } else if let Some(action) = link_action {
+                notify::handle_link(app.handle(), action, true);
             } else if !config.behavior.start_minimized {
                 // Shown once the page has rendered, so the window never opens blank.
                 overlay::show_main_when_ready(app.handle());
@@ -425,6 +446,7 @@ pub fn run() {
             commands::open_editor,
             commands::editor_info,
             commands::editor_pixels,
+            commands::editor_ready,
             commands::editor_unsaved,
             commands::editor_ocr,
             commands::ocr_languages,
@@ -438,10 +460,57 @@ pub fn run() {
             std::process::exit(1);
         }
     };
-    app.run(|_, event| {
+    app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
+            trace::step("event loop ended; Snippy exits");
+            // Unhook the Win10 keyboard hook immediately so teardown never stalls keystrokes.
+            let _ = keyhook::set_active(app, false);
             instances::closing();
         }
     });
-    trace::step("event loop ended; Snippy exits");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    #[test]
+    fn build_rs_and_lib_rs_declare_the_same_commands() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let build_src = std::fs::read_to_string(root.join("build.rs")).expect("read build.rs");
+        let lib_src = std::fs::read_to_string(root.join("src/lib.rs")).expect("read src/lib.rs");
+
+        let build_block = build_src
+            .split("let commands = &[")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .expect("commands list in build.rs");
+        let build_cmds: BTreeSet<String> = build_block
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim().trim_end_matches(',');
+                trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(str::to_owned)
+            })
+            .collect();
+
+        let lib_block = lib_src
+            .split("tauri::generate_handler![")
+            .nth(1)
+            .and_then(|rest| rest.split("]);").next())
+            .expect("generate_handler! in src/lib.rs");
+        let lib_cmds: BTreeSet<String> = lib_block
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim().trim_end_matches(',');
+                trimmed.strip_prefix("commands::").map(str::to_owned)
+            })
+            .collect();
+
+        assert!(!build_cmds.is_empty());
+        assert_eq!(build_cmds, lib_cmds, "build.rs commands and lib.rs generate_handler! diverged");
+    }
 }

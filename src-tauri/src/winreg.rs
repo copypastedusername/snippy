@@ -1,12 +1,14 @@
-//! Small, typed helpers over the Win32 registry API. Writes go to HKEY_CURRENT_USER only.
+//! Small, typed helpers over the Win32 registry API.
 
 use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 
 fn wide(value: &str) -> Vec<u16> {
@@ -16,12 +18,21 @@ fn wide(value: &str) -> Vec<u16> {
         .collect()
 }
 
-fn check(status: WIN32_ERROR, action: &str, key: &str) -> Result<(), String> {
+fn root_name(root: HKEY) -> &'static str {
+    if root == HKEY_LOCAL_MACHINE {
+        "HKLM"
+    } else {
+        "HKCU"
+    }
+}
+
+fn check(status: WIN32_ERROR, root: HKEY, action: &str, key: &str) -> Result<(), String> {
     if status == ERROR_SUCCESS {
         Ok(())
     } else {
         Err(format!(
-            "Could not {action} HKCU\\{key}: {}",
+            "Could not {action} {}\\{key}: {}",
+            root_name(root),
             windows::core::Error::from(status.to_hresult()).message()
         ))
     }
@@ -49,9 +60,9 @@ pub fn set_machine_string(key: &str, name: &str, value: &str) -> Result<(), Stri
     set_string(HKEY_LOCAL_MACHINE, key, Some(name), value)
 }
 
-/// Reads a string of up to 4095 characters from HKLM.
+/// Reads a string from HKLM (arbitrary length, up to the sanity cap).
 pub fn read_machine_long_string(key: &str, name: &str) -> Option<String> {
-    read_string::<4096>(HKEY_LOCAL_MACHINE, key, name)
+    read_string(HKEY_LOCAL_MACHINE, key, name).ok().flatten()
 }
 
 /// Deletes one value under HKLM; a missing key or value is not an error.
@@ -68,7 +79,7 @@ pub fn delete_machine_value(key: &str, name: &str) -> Result<(), String> {
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
-    check(status, "clean up", key)
+    check(status, HKEY_LOCAL_MACHINE, "clean up", key)
 }
 
 fn set_string(root: HKEY, key: &str, name: Option<&str>, value: &str) -> Result<(), String> {
@@ -88,7 +99,7 @@ fn set_string(root: HKEY, key: &str, name: Option<&str>, value: &str) -> Result<
             None,
         )
     };
-    check(status, "create", key)?;
+    check(status, root, "create", key)?;
     let handle = Key(handle);
 
     let name = name.map(wide);
@@ -107,7 +118,7 @@ fn set_string(root: HKEY, key: &str, name: Option<&str>, value: &str) -> Result<
             Some(&data),
         )
     };
-    check(status, "write", key)
+    check(status, root, "write", key)
 }
 
 /// Deletes one value under HKCU; a missing key or value is not an error.
@@ -124,7 +135,7 @@ pub fn delete_user_value(key: &str, name: &str) -> Result<(), String> {
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
-    check(status, "clean up", key)
+    check(status, HKEY_CURRENT_USER, "clean up", key)
 }
 
 /// Deletes a key and everything below it under HKCU; a missing key is not an error.
@@ -135,7 +146,7 @@ pub fn delete_user_tree(key: &str) -> Result<(), String> {
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
-    check(status, "remove", key)
+    check(status, HKEY_CURRENT_USER, "remove", key)
 }
 
 /// Reads a DWORD from HKCU; `None` when the key or value is missing or has another type.
@@ -158,39 +169,62 @@ pub fn read_user_dword(key: &str, name: &str) -> Option<u32> {
     (status == ERROR_SUCCESS).then_some(value)
 }
 
-/// Reads a short string from HKLM; `None` when missing or longer than 255 characters.
+/// Reads a string from HKLM; `None` when missing or unreadable.
 pub fn read_machine_string(key: &str, name: &str) -> Option<String> {
-    read_string::<256>(HKEY_LOCAL_MACHINE, key, name)
+    read_string(HKEY_LOCAL_MACHINE, key, name).ok().flatten()
 }
 
-/// Reads a string (up to 1023 characters, enough for a quoted long path) from HKCU; `None` when
-/// missing, longer or of another type.
+/// Reads a string from HKCU; `None` when missing or unreadable.
 pub fn read_user_string(key: &str, name: &str) -> Option<String> {
-    read_string::<1024>(HKEY_CURRENT_USER, key, name)
+    read_string(HKEY_CURRENT_USER, key, name).ok().flatten()
 }
 
-fn read_string<const UNITS: usize>(root: HKEY, key: &str, name: &str) -> Option<String> {
+/// Reads a string from HKCU, distinguishing a missing key/value (`Ok(None)`) from a read failure
+/// (`Err`), so read-modify-write callers never clobber an unreadable value.
+pub fn try_read_user_string(key: &str, name: &str) -> Result<Option<String>, String> {
+    read_string(HKEY_CURRENT_USER, key, name)
+}
+
+/// Reads a `REG_SZ` or `REG_EXPAND_SZ` value, resizing dynamically on `ERROR_MORE_DATA`.
+fn read_string(root: HKEY, key: &str, name: &str) -> Result<Option<String>, String> {
+    const INITIAL_UNITS: usize = 256;
+    const MAX_BYTES: u32 = 1024 * 1024;
     let (key_name, value_name) = (wide(key), wide(name));
-    let mut buffer = vec![0_u16; UNITS];
-    let mut size = (UNITS * std::mem::size_of::<u16>()) as u32;
-    // SAFETY: both names are NUL-terminated; `size` is the buffer size in bytes.
-    let status = unsafe {
-        RegGetValueW(
-            root,
-            PCWSTR(key_name.as_ptr()),
-            PCWSTR(value_name.as_ptr()),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buffer.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let mut buffer = vec![0_u16; INITIAL_UNITS];
+    let mut size = (buffer.len() * std::mem::size_of::<u16>()) as u32;
+    loop {
+        // SAFETY: both names are NUL-terminated; `size` is the buffer size in bytes.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(key_name.as_ptr()),
+                PCWSTR(value_name.as_ptr()),
+                flags,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status == ERROR_MORE_DATA {
+            if size == 0 || size > MAX_BYTES {
+                return Err(format!(
+                    "Could not read {}\\{key}: value is unexpectedly large ({size} bytes)",
+                    root_name(root)
+                ));
+            }
+            buffer.resize((size as usize).div_ceil(std::mem::size_of::<u16>()), 0);
+            size = (buffer.len() * std::mem::size_of::<u16>()) as u32;
+            continue;
+        }
+        check(status, root, "read", key)?;
+        let len = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        return Ok(Some(String::from_utf16_lossy(&buffer[..len])));
     }
-    let len = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(buffer.len());
-    Some(String::from_utf16_lossy(&buffer[..len]))
 }

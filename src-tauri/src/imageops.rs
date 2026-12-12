@@ -187,7 +187,7 @@ fn fitted_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -
     }
 }
 
-fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
+pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Adaptive)
         .write_image(

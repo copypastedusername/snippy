@@ -6,20 +6,48 @@ use image::RgbaImage;
 use serde::Serialize;
 use std::ffi::OsString;
 use std::io::Write;
+use std::marker::PhantomData;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows::Win32::UI::Shell::{
-    SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+    ILCreateFromPathW, ILFree, SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteW,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
+    SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
+
+struct StaComGuard {
+    uninitialize: bool,
+    _same_thread: PhantomData<*const ()>,
+}
+
+impl StaComGuard {
+    fn enter() -> Self {
+        // SAFETY: paired with CoUninitialize on Drop when S_OK or S_FALSE is returned.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self {
+            uninitialize: hr.is_ok() && hr != RPC_E_CHANGED_MODE,
+            _same_thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: matches CoInitializeEx on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 /// Characters Windows rejects in file names, besides the path separators checked separately.
 const INVALID_FILENAME_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
 /// Leaves room for a `_NNN` collision suffix and the extension within the 255-character limit.
@@ -28,6 +56,11 @@ pub(crate) const MAX_STEM_CHARS: usize = 200;
 /// "Naming Files, Paths, and Namespaces". Superscript digits count as digits for COM/LPT.
 const RESERVED_DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
 const RESERVED_NUMBERED_DEVICES: [&str; 2] = ["COM", "LPT"];
+
+/// Validates that `pattern` expands into a legal Windows file stem.
+pub fn validate_filename_pattern(pattern: &str) -> Result<(), String> {
+    render_stem(pattern, Local::now()).map(|_| ())
+}
 
 /// Expands the strftime pattern and checks the result is a usable Windows file name.
 fn render_stem<Tz>(pattern: &str, now: chrono::DateTime<Tz>) -> Result<String, String>
@@ -108,6 +141,12 @@ pub struct CaptureItem {
 }
 
 pub fn save(image: &RgbaImage, output: &OutputConfig) -> Result<PathBuf, String> {
+    let bytes = imageops::encode(image, output.format, output.jpeg_quality)?;
+    save_bytes(&bytes, output)
+}
+
+/// Writes already-encoded image bytes into `output.directory` using `output.filename_pattern`.
+pub fn save_bytes(bytes: &[u8], output: &OutputConfig) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&output.directory).map_err(|error| {
         format!(
             "Failed to create output directory {}: {error}",
@@ -116,7 +155,6 @@ pub fn save(image: &RgbaImage, output: &OutputConfig) -> Result<PathBuf, String>
     })?;
 
     let stem = render_stem(&output.filename_pattern, Local::now())?;
-    let bytes = imageops::encode(image, output.format, output.jpeg_quality)?;
     let extension = output.format.extension();
     let mut suffix = 1_u32;
     let (path, mut file) = loop {
@@ -140,7 +178,7 @@ pub fn save(image: &RgbaImage, output: &OutputConfig) -> Result<PathBuf, String>
             Err(error) => return Err(format!("Failed to create {}: {error}", path.display())),
         }
     };
-    if let Err(error) = file.write_all(&bytes) {
+    if let Err(error) = file.write_all(bytes) {
         drop(file);
         let _ = std::fs::remove_file(&path);
         return Err(format!("Failed to save {}: {error}", path.display()));
@@ -153,28 +191,30 @@ pub fn save(image: &RgbaImage, output: &OutputConfig) -> Result<PathBuf, String>
 
 fn strip_extended_length_prefix(path: PathBuf) -> PathBuf {
     const PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-    const UNC_PREFIX: [u16; 8] = [
-        b'\\' as u16,
-        b'\\' as u16,
-        b'?' as u16,
-        b'\\' as u16,
-        b'U' as u16,
-        b'N' as u16,
-        b'C' as u16,
-        b'\\' as u16,
-    ];
+    const MAX_LEGACY_PATH: usize = 260;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let plain = if wide.starts_with(&UNC_PREFIX) {
+    if !wide.starts_with(&PREFIX) {
+        return path;
+    }
+    let after = &wide[PREFIX.len()..];
+    let is_unc = after.len() >= 4
+        && (after[0] == b'U' as u16 || after[0] == b'u' as u16)
+        && (after[1] == b'N' as u16 || after[1] == b'n' as u16)
+        && (after[2] == b'C' as u16 || after[2] == b'c' as u16)
+        && after[3] == b'\\' as u16;
+    let plain: Vec<u16> = if is_unc {
         [b'\\' as u16, b'\\' as u16]
             .into_iter()
-            .chain(wide[UNC_PREFIX.len()..].iter().copied())
+            .chain(after[4..].iter().copied())
             .collect()
-    } else if wide.starts_with(&PREFIX) {
-        wide[PREFIX.len()..].to_vec()
     } else {
-        return path;
+        after.to_vec()
     };
+    // On Windows 10 LongPathsEnabled is off by default: keep `\\?\` when stripping would exceed MAX_PATH.
+    if plain.len() >= MAX_LEGACY_PATH {
+        return path;
+    }
     PathBuf::from(OsString::from_wide(&plain))
 }
 
@@ -209,23 +249,35 @@ pub fn resolve_capture(path: &Path, output_directory: &Path) -> Result<PathBuf, 
             path.display()
         ))
     };
-    // Before touching the path at all, it must be on the output folder's drive or share: resolving
-    // a path to another computer (a UNC path) would already make Windows contact it.
+    if !path.is_absolute() {
+        return not_a_capture();
+    }
+    // Before touching the untrusted path at all, it must be on the output folder's drive or share:
+    // resolving a path to another computer (a UNC path) would already make Windows contact it.
     let root = |path: &Path| match path.components().next() {
         Some(std::path::Component::Prefix(prefix)) => {
             Some(prefix.as_os_str().to_string_lossy().to_lowercase())
         }
         _ => None,
     };
-    let output = strip_extended_length_prefix(output_directory.to_path_buf());
+    // Canonicalise the trusted output directory first so junctions/symlinks/substs across drives
+    // match the canonical paths returned by `save()`.
+    let canonical_output = normalize_path(output_directory);
+    let raw_output = strip_extended_length_prefix(output_directory.to_path_buf());
     let candidate = strip_extended_length_prefix(path.to_path_buf());
-    if root(&candidate).is_none() || root(&candidate) != root(&output) {
+    let candidate_root = root(&candidate);
+    if candidate_root.is_none()
+        || (candidate_root != root(&canonical_output) && candidate_root != root(&raw_output))
+    {
         return not_a_capture();
     }
-    let resolved = normalize_path(path);
+    let resolved = match path.canonicalize() {
+        Ok(canonical) => strip_extended_length_prefix(canonical),
+        Err(_) => return Err(format!("{} no longer exists", path.display())),
+    };
     let inside_output = resolved
         .parent()
-        .is_some_and(|parent| paths_match(parent, &normalize_path(output_directory)));
+        .is_some_and(|parent| paths_match(parent, &canonical_output));
     if !inside_output || !is_image_path(&resolved) {
         return not_a_capture();
     }
@@ -251,7 +303,18 @@ pub fn capture_item(path: &Path, image: &RgbaImage, thumbnail: String) -> Captur
     }
 }
 
+#[cfg(test)]
 pub fn scan_recent_captures(directory: &Path, limit: usize) -> Vec<CaptureItem> {
+    scan_recent_captures_reusing(directory, limit, &[])
+}
+
+/// Scans `directory` for the `limit` newest images, reusing dimensions and thumbnails from `known`
+/// when a file's path and timestamp match so unchanged captures are not decoded from disk again.
+pub fn scan_recent_captures_reusing(
+    directory: &Path,
+    limit: usize,
+    known: &[CaptureItem],
+) -> Vec<CaptureItem> {
     struct Candidate {
         path: PathBuf,
         modified: SystemTime,
@@ -318,16 +381,6 @@ pub fn scan_recent_captures(directory: &Path, limit: usize) -> Vec<CaptureItem> 
         if items.len() == limit {
             break;
         }
-        let image = match image::open(&candidate.path) {
-            Ok(image) => image.into_rgba8(),
-            Err(error) => {
-                log::warn!(
-                    "Skipping unreadable capture {}: {error}",
-                    candidate.path.display()
-                );
-                continue;
-            }
-        };
         let path = match candidate.path.canonicalize() {
             Ok(path) => strip_extended_length_prefix(path),
             Err(error) => {
@@ -338,6 +391,34 @@ pub fn scan_recent_captures(directory: &Path, limit: usize) -> Vec<CaptureItem> 
                 continue;
             }
         };
+        let timestamp = candidate
+            .modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        if let Some(reused) = known.iter().find(|item| {
+            !item.thumbnail.is_empty()
+                && paths_match(Path::new(&item.path), &path)
+                && item.timestamp.abs_diff(timestamp) <= 2_000
+        }) {
+            items.push(CaptureItem {
+                path: path.to_string_lossy().into_owned(),
+                name: path
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+                width: reused.width,
+                height: reused.height,
+                timestamp,
+                thumbnail: reused.thumbnail.clone(),
+            });
+            continue;
+        }
+        let image = match image::open(&path) {
+            Ok(image) => image.into_rgba8(),
+            Err(error) => {
+                log::warn!("Skipping unreadable capture {}: {error}", path.display());
+                continue;
+            }
+        };
         items.push(CaptureItem {
             path: path.to_string_lossy().into_owned(),
             name: path
@@ -345,10 +426,7 @@ pub fn scan_recent_captures(directory: &Path, limit: usize) -> Vec<CaptureItem> 
                 .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
             width: image.width(),
             height: image.height(),
-            timestamp: candidate
-                .modified
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_millis() as u64),
+            timestamp,
             thumbnail: imageops::thumbnail_data_url(&image),
         });
     }
@@ -358,6 +436,7 @@ pub fn scan_recent_captures(directory: &Path, limit: usize) -> Vec<CaptureItem> 
 /// Moves a capture to the Recycle Bin, so a delete from the flyout or recents can be undone.
 /// On volumes without a Recycle Bin (some network shares) Windows asks first.
 pub fn delete(path: &Path) -> Result<(), String> {
+    let _com = StaComGuard::enter();
     // pFrom is a list of paths, each NUL-terminated, ending with an extra NUL.
     let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     // FOF_WANTNUKEWARNING: where there is no Recycle Bin (some network folders) Windows asks
@@ -386,6 +465,7 @@ pub fn delete(path: &Path) -> Result<(), String> {
 }
 
 pub fn open(path: &Path) -> Result<(), String> {
+    let _com = StaComGuard::enter();
     let operation: Vec<u16> = "open\0".encode_utf16().collect();
     let path_wide: Vec<u16> = path
         .as_os_str()
@@ -413,23 +493,31 @@ pub fn open(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Opens Explorer with `path` selected using Shell COM (`SHOpenFolderAndSelectItems`), avoiding
+/// both comma parsing bugs in `explorer.exe /select,` and binary planting next to portable exes.
 pub fn reveal(path: &Path) -> Result<(), String> {
-    spawn_explorer([std::ffi::OsStr::new("/select,"), path.as_os_str()])
+    let _com = StaComGuard::enter();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated; the PIDL is freed with `ILFree` before returning.
+    unsafe {
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        if pidl.is_null() {
+            return Err(format!("Could not locate {} in Explorer", path.display()));
+        }
+        let result = SHOpenFolderAndSelectItems(pidl, None, 0);
+        ILFree(Some(pidl.cast_const()));
+        result.map_err(|error| format!("Failed to reveal {}: {error}", path.display()))
+    }
 }
 
 pub fn open_directory(path: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path)
         .map_err(|error| format!("Failed to create {}: {error}", path.display()))?;
-    spawn_explorer([path.as_os_str()])
-}
-
-fn spawn_explorer<'a>(args: impl IntoIterator<Item = &'a std::ffi::OsStr>) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Failed to launch Explorer: {error}"))
+    open(path)
 }
 
 #[cfg(test)]

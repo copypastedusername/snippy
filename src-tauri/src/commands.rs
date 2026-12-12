@@ -68,21 +68,44 @@ pub async fn set_config(app: tauri::AppHandle, config: Config) -> Result<Config,
 fn apply_config(app: &tauri::AppHandle, mut config: Config) -> Result<Config, String> {
     config.validate();
     let state = app.state::<AppState>();
+    let _apply_guard = crate::lock(&state.config_apply, "config apply")?;
     let previous = state.config()?;
-    // Change the Windows registration first: if it fails, the old setting stays saved.
+    // Change Windows registrations first: if any step fails, roll back earlier registry changes so
+    // the registry never drifts from config.json.
+    let mut changed_notifications = false;
+    let mut changed_screenclip = false;
     if previous.behavior.windows_notifications != config.behavior.windows_notifications {
         set_notification_identity(config.behavior.windows_notifications)?;
+        changed_notifications = true;
     }
     let wants_link = config.behavior.wants_screenclip_link();
     if previous.behavior.wants_screenclip_link() != wants_link {
-        set_screenclip_handler(wants_link)?;
+        if let Err(error) = set_screenclip_handler(wants_link) {
+            if changed_notifications {
+                let _ = set_notification_identity(previous.behavior.windows_notifications);
+            }
+            return Err(error);
+        }
+        changed_screenclip = true;
     }
-    crate::config::save(&config)?;
+    if let Err(error) = crate::config::save(&config) {
+        if changed_screenclip {
+            let _ = set_screenclip_handler(previous.behavior.wants_screenclip_link());
+        }
+        if changed_notifications {
+            let _ = set_notification_identity(previous.behavior.windows_notifications);
+        }
+        return Err(error);
+    }
     *state
         .config
         .write()
         .map_err(|_| "Config lock is poisoned".to_owned())? = config.clone();
 
+    if previous.behavior.check_updates && !config.behavior.check_updates {
+        crate::updater::clear_offered();
+        tray::refresh_update(app, None);
+    }
     let previous_directory = storage::normalize_path(&previous.output.directory);
     let next_directory = storage::normalize_path(&config.output.directory);
     if !storage::paths_match(&previous_directory, &next_directory) {
@@ -255,9 +278,13 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Plays a capture sound once, so the settings page can preview it before choosing.
 #[tauri::command]
-pub fn preview_sound(sound: String) -> Result<(), String> {
-    crate::sound::play(sound.parse()?);
-    Ok(())
+pub async fn preview_sound(sound: String) -> Result<(), String> {
+    let parsed: crate::sound::CaptureSound = sound.parse()?;
+    blocking("Sound preview", move || {
+        crate::sound::play(parsed);
+        Ok(())
+    })
+    .await
 }
 
 /// Opens Settings > Default apps on Snippy's page, where it can be made the Win+Shift+S handler.
@@ -277,8 +304,11 @@ pub async fn reset_config(app: tauri::AppHandle) -> Result<Config, String> {
 #[tauri::command]
 pub async fn pick_output_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
     blocking("Folder picker", move || {
-        app.dialog()
-            .file()
+        let mut picker = app.dialog().file();
+        if let Some(main) = app.get_webview_window(overlay::MAIN) {
+            picker = picker.set_parent(&main);
+        }
+        picker
             .blocking_pick_folder()
             .map(|path| {
                 path.into_path()
@@ -353,8 +383,8 @@ pub async fn overlay_pixels(
 }
 
 #[tauri::command]
-pub fn overlay_ready(app: tauri::AppHandle) -> Result<(), String> {
-    capture::overlay_ready(&app)
+pub fn overlay_ready(app: tauri::AppHandle, session: Option<u64>) -> Result<(), String> {
+    capture::overlay_ready(&app, session)
 }
 
 #[tauri::command]
@@ -523,7 +553,11 @@ pub async fn recent_captures(app: tauri::AppHandle) -> Result<Vec<CaptureItem>, 
         // No config lock is held during the scan: the cache is tagged with the scanned folder, so a
         // concurrent folder change only causes a miss, never results from the wrong folder.
         let directory = state.config()?.output.directory;
-        recents::load(&state.recents, &directory, storage::scan_recent_captures)
+        recents::load_reusing(
+            &state.recents,
+            &directory,
+            storage::scan_recent_captures_reusing,
+        )
     })
     .await
 }
@@ -642,11 +676,21 @@ pub fn editor_info(app: tauri::AppHandle) -> Result<crate::editor::EditorInfo, S
 }
 
 #[tauri::command]
-pub fn editor_pixels(
+pub async fn editor_pixels(
     app: tauri::AppHandle,
     document: Option<u64>,
 ) -> Result<tauri::ipc::Response, String> {
-    crate::editor::pixels(&app, document).map(tauri::ipc::Response::new)
+    // Copying a full-resolution capture (tens of MB) must not block the UI thread.
+    blocking("Editor pixels", move || {
+        crate::editor::pixels(&app, document).map(tauri::ipc::Response::new)
+    })
+    .await
+}
+
+/// The editor page has painted its first frame and is ready to be shown.
+#[tauri::command]
+pub fn editor_ready(app: tauri::AppHandle) -> Result<(), String> {
+    crate::editor::ready(&app)
 }
 
 /// The editor page reports whether it holds changes that were not saved or copied.
