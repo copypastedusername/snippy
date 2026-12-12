@@ -442,6 +442,12 @@ pub async fn editor_qr(request: tauri::ipc::Request<'_>) -> Result<Vec<String>, 
     .await
 }
 
+/// Opens a web link decoded from a QR code in the editor after strict `http(s)://` validation.
+#[tauri::command]
+pub async fn open_qr_url(url: String) -> Result<(), String> {
+    blocking("Open QR link", move || crate::storage::open_url(&url)).await
+}
+
 /// A selection drawn on in the overlay: its flattened pixels arrive as a raw RGBA body, with the
 /// snip in `snippy-session` and the size in `snippy-width` / `snippy-height`.
 #[tauri::command]

@@ -12,6 +12,7 @@
     "allow-editor-unsaved",
     "allow-editor-ocr",
     "allow-editor-qr",
+    "allow-open-qr-url",
     "allow-ocr-languages",
     "allow-editor-export"
   ]

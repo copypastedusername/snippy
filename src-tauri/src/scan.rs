@@ -91,60 +91,245 @@ pub fn read_text(area: &RgbaImage) -> Result<CopiedText, String> {
     })
 }
 
-/// The contents of every QR code found in the area. Composites transparent pixels onto white so
-/// transparent PNG QR codes decode, and retries with a white quiet zone and inverted luma for
-/// tightly cropped or dark-mode QR codes.
+/// The contents of every QR code found in the area.
+///
+/// Uses a fast padded greyscale pass first (covering normal, transparent-dark, and tightly cropped
+/// QR codes in one pass), then falls back to inverted dark-mode / white-on-transparent compositing,
+/// contrast-stretched / colour-channel extraction for low-contrast or coloured QR codes, and
+/// nearest-neighbour upscaling for small 1–2 px/module QR codes.
 pub fn qr_codes(area: &RgbaImage) -> Vec<String> {
-    let (width, height) = area.dimensions();
+    const QUIET_PAD: usize = 16;
+    const SMALL_UPSCALE_3X_MAX: usize = 500;
+    const SMALL_UPSCALE_2X_MAX: usize = 800;
+
+    let (width_u32, height_u32) = area.dimensions();
+    let (width, height) = (width_u32 as usize, height_u32 as usize);
     if width == 0 || height == 0 {
         return Vec::new();
     }
-    let luma = |x: usize, y: usize| -> u8 {
-        let [red, green, blue, alpha] = area.get_pixel(x as u32, y as u32).0;
-        let composite = |channel: u8| -> u32 {
+
+    let pixel_count = width.saturating_mul(height);
+    let mut luma_white = Vec::with_capacity(pixel_count);
+    let mut luma_black = Vec::with_capacity(pixel_count);
+    let mut min_luma = 255u8;
+    let mut max_luma = 0u8;
+    let mut min_ch = [255u8; 3];
+    let mut max_ch = [0u8; 3];
+    let mut has_transparency = false;
+
+    for pixel in area.pixels() {
+        let [red, green, blue, alpha] = pixel.0;
+        let (rw, gw, bw, rb, gb, bb) = if alpha == 255 {
+            (
+                u32::from(red),
+                u32::from(green),
+                u32::from(blue),
+                u32::from(red),
+                u32::from(green),
+                u32::from(blue),
+            )
+        } else {
+            has_transparency = true;
             let a = u32::from(alpha);
-            (u32::from(channel) * a + 255 * (255 - a) + 127) / 255
+            let inv = 255 - a;
+            (
+                (u32::from(red) * a + 255 * inv + 127) / 255,
+                (u32::from(green) * a + 255 * inv + 127) / 255,
+                (u32::from(blue) * a + 255 * inv + 127) / 255,
+                (u32::from(red) * a + 127) / 255,
+                (u32::from(green) * a + 127) / 255,
+                (u32::from(blue) * a + 127) / 255,
+            )
         };
-        let (r, g, b) = (composite(red), composite(green), composite(blue));
-        ((r * 299 + g * 587 + b * 114) / 1000) as u8
-    };
-    let decode_greyscale = |w: usize, h: usize, pixel: &dyn Fn(usize, usize) -> u8| -> Vec<String> {
-        let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, pixel);
-        prepared
-            .detect_grids()
-            .into_iter()
-            .filter_map(|grid| grid.decode().ok().map(|(_, content)| content))
-            .filter(|content| !content.is_empty())
-            .collect()
+        let lw = ((rw * 299 + gw * 587 + bw * 114) / 1000) as u8;
+        let lb = ((rb * 299 + gb * 587 + bb * 114) / 1000) as u8;
+        luma_white.push(lw);
+        luma_black.push(lb);
+        min_luma = min_luma.min(lw);
+        max_luma = max_luma.max(lw);
+        for (i, v) in [rw as u8, gw as u8, bw as u8].into_iter().enumerate() {
+            min_ch[i] = min_ch[i].min(v);
+            max_ch[i] = max_ch[i].max(v);
+        }
+    }
+
+    let decode_padded = |plane: &[u8], invert: bool, scale: usize| -> Vec<String> {
+        let sw = width * scale;
+        let sh = height * scale;
+        let pw = sw + QUIET_PAD * 2;
+        let ph = sh + QUIET_PAD * 2;
+        let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(pw, ph, |x, y| {
+            if x < QUIET_PAD || y < QUIET_PAD || x >= QUIET_PAD + sw || y >= QUIET_PAD + sh {
+                255
+            } else {
+                let sx = (x - QUIET_PAD) / scale;
+                let sy = (y - QUIET_PAD) / scale;
+                let value = plane[sy * width + sx];
+                if invert {
+                    255 - value
+                } else {
+                    value
+                }
+            }
+        });
+        dedup_preserve_order(
+            prepared
+                .detect_grids()
+                .into_iter()
+                .filter_map(|grid| grid.decode().ok().map(|(_, content)| content))
+                .filter(|content| !content.is_empty())
+                .collect(),
+        )
     };
 
-    let found = decode_greyscale(width as usize, height as usize, &luma);
+    // Pass 1: normal dark-on-light (also covers transparent-dark and tightly cropped QR codes).
+    let found = decode_padded(&luma_white, false, 1);
     if !found.is_empty() {
         return found;
     }
 
-    // Retry with a small white quiet-zone border (helps tightly cropped QR codes).
-    let pad = 16usize;
-    let (pw, ph) = (width as usize + pad * 2, height as usize + pad * 2);
-    let found = decode_greyscale(pw, ph, &|x, y| {
-        if x < pad || y < pad || x >= pad + width as usize || y >= pad + height as usize {
-            255
-        } else {
-            luma(x - pad, y - pad)
-        }
-    });
+    // Pass 2: inverted light-on-dark (and white-on-transparent via black matte).
+    let inverted_source = if has_transparency {
+        &luma_black
+    } else {
+        &luma_white
+    };
+    let found = decode_padded(inverted_source, true, 1);
     if !found.is_empty() {
         return found;
     }
 
-    // Retry inverted for light-on-dark (dark-mode) QR codes.
-    decode_greyscale(pw, ph, &|x, y| {
-        if x < pad || y < pad || x >= pad + width as usize || y >= pad + height as usize {
-            255
-        } else {
-            255 - luma(x - pad, y - pad)
+    // Pass 3: contrast-stretched luma for washed-out / low-contrast QR codes.
+    let luma_span = max_luma.saturating_sub(min_luma);
+    let stretched = if (12..=210).contains(&luma_span) {
+        Some(stretch_plane(&luma_white, min_luma, max_luma))
+    } else {
+        None
+    };
+    if let Some(plane) = stretched.as_deref() {
+        let found = decode_padded(plane, false, 1);
+        if !found.is_empty() {
+            return found;
         }
-    })
+        let found = decode_padded(plane, true, 1);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+
+    // Pass 4: single highest-contrast colour channel when colour separation beats luma
+    // (for example yellow or cyan QR codes on white, or blue QR codes on dark backgrounds).
+    let best_channel = (0..3usize)
+        .map(|i| (i, max_ch[i].saturating_sub(min_ch[i])))
+        .max_by_key(|&(_, span)| span)
+        .filter(|&(_, span)| span >= 24 && span > luma_span.saturating_add(15))
+        .map(|(channel, _)| {
+            let (plane_w, min_w, max_w) = extract_channel(area, channel, 255);
+            let plane_w = stretch_plane(&plane_w, min_w, max_w);
+            let plane_b = if has_transparency {
+                let (plane_b, min_b, max_b) = extract_channel(area, channel, 0);
+                Some(stretch_plane(&plane_b, min_b, max_b))
+            } else {
+                None
+            };
+            (plane_w, plane_b)
+        });
+    if let Some((ref plane_w, ref plane_b)) = best_channel {
+        let found = decode_padded(plane_w, false, 1);
+        if !found.is_empty() {
+            return found;
+        }
+        let inv_plane = plane_b.as_deref().unwrap_or(plane_w.as_slice());
+        let found = decode_padded(inv_plane, true, 1);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+
+    // Pass 5: nearest-neighbour upscale for tiny (1–2 px/module) QR codes on small crops.
+    let scale = if width <= SMALL_UPSCALE_3X_MAX && height <= SMALL_UPSCALE_3X_MAX {
+        3
+    } else if width <= SMALL_UPSCALE_2X_MAX && height <= SMALL_UPSCALE_2X_MAX {
+        2
+    } else {
+        1
+    };
+    if scale > 1 {
+        let found = decode_padded(&luma_white, false, scale);
+        if !found.is_empty() {
+            return found;
+        }
+        let found = decode_padded(inverted_source, true, scale);
+        if !found.is_empty() {
+            return found;
+        }
+        if let Some(plane) = stretched.as_deref() {
+            let found = decode_padded(plane, false, scale);
+            if !found.is_empty() {
+                return found;
+            }
+            let found = decode_padded(plane, true, scale);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        if let Some((ref plane_w, ref plane_b)) = best_channel {
+            let found = decode_padded(plane_w, false, scale);
+            if !found.is_empty() {
+                return found;
+            }
+            let inv_plane = plane_b.as_deref().unwrap_or(plane_w.as_slice());
+            let found = decode_padded(inv_plane, true, scale);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn stretch_plane(plane: &[u8], min: u8, max: u8) -> Vec<u8> {
+    let span = u32::from(max.saturating_sub(min));
+    if span == 0 {
+        return plane.to_vec();
+    }
+    plane
+        .iter()
+        .map(|&v| ((u32::from(v.saturating_sub(min)) * 255 + span / 2) / span) as u8)
+        .collect()
+}
+
+fn extract_channel(area: &RgbaImage, channel: usize, matte: u8) -> (Vec<u8>, u8, u8) {
+    let (width, height) = area.dimensions();
+    let mut plane = Vec::with_capacity((width as usize).saturating_mul(height as usize));
+    let mut min = 255u8;
+    let mut max = 0u8;
+    let matte = u32::from(matte);
+    for pixel in area.pixels() {
+        let value = pixel.0[channel];
+        let alpha = pixel.0[3];
+        let blended = if alpha == 255 {
+            value
+        } else {
+            let a = u32::from(alpha);
+            ((u32::from(value) * a + matte * (255 - a) + 127) / 255) as u8
+        };
+        min = min.min(blended);
+        max = max.max(blended);
+        plane.push(blended);
+    }
+    (plane, min, max)
+}
+
+fn dedup_preserve_order(codes: Vec<String>) -> Vec<String> {
+    let mut unique = Vec::with_capacity(codes.len());
+    for code in codes {
+        if !unique.contains(&code) {
+            unique.push(code);
+        }
+    }
+    unique
 }
 
 /// The first line, shortened for the flyout.
@@ -223,29 +408,38 @@ mod tests {
         "#######.#..###.#.##..#.#....#.#..",
     ];
 
-    /// Draws a QR code with 4 px modules and a 4-module white margin, as a QR code on screen.
-    fn draw_qr(rows: &[&str]) -> RgbaImage {
-        const MODULE: u32 = 4;
-        const MARGIN: u32 = 4 * MODULE;
-        let side = rows.len() as u32 * MODULE + 2 * MARGIN;
-        let mut qr = RgbaImage::from_pixel(side, side, image::Rgba([255, 255, 255, 255]));
+    /// Draws a QR code with configurable module size, margin, foreground and background colours.
+    fn draw_qr_styled(
+        rows: &[&str],
+        module_px: u32,
+        margin_px: u32,
+        fg: [u8; 4],
+        bg: [u8; 4],
+    ) -> RgbaImage {
+        let side = rows.len() as u32 * module_px + 2 * margin_px;
+        let mut qr = RgbaImage::from_pixel(side, side, image::Rgba(bg));
         for (row, line) in rows.iter().enumerate() {
             for (column, module) in line.chars().enumerate() {
                 if module != '#' {
                     continue;
                 }
                 let (left, top) = (
-                    MARGIN + column as u32 * MODULE,
-                    MARGIN + row as u32 * MODULE,
+                    margin_px + column as u32 * module_px,
+                    margin_px + row as u32 * module_px,
                 );
-                for y in top..top + MODULE {
-                    for x in left..left + MODULE {
-                        qr.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                for y in top..top + module_px {
+                    for x in left..left + module_px {
+                        qr.put_pixel(x, y, image::Rgba(fg));
                     }
                 }
             }
         }
         qr
+    }
+
+    /// Draws a QR code with 4 px modules and a 4-module white margin, as a QR code on screen.
+    fn draw_qr(rows: &[&str]) -> RgbaImage {
+        draw_qr_styled(rows, 4, 16, [0, 0, 0, 255], [255, 255, 255, 255])
     }
 
     #[test]
@@ -257,6 +451,90 @@ mod tests {
         let copied = read_area(&area).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(copied.title, "QR code copied");
         assert_eq!(copied.text, "https://github.com/copypastedusername/snippy");
+    }
+
+    #[test]
+    fn tightly_cropped_qr_code_decodes() {
+        let qr = draw_qr_styled(&REPOSITORY_QR, 4, 0, [0, 0, 0, 255], [255, 255, 255, 255]);
+        assert_eq!(
+            qr_codes(&qr),
+            vec!["https://github.com/copypastedusername/snippy"]
+        );
+    }
+
+    #[test]
+    fn light_on_dark_qr_code_decodes() {
+        let qr = draw_qr_styled(&REPOSITORY_QR, 4, 8, [240, 240, 240, 255], [24, 24, 28, 255]);
+        assert_eq!(
+            qr_codes(&qr),
+            vec!["https://github.com/copypastedusername/snippy"]
+        );
+    }
+
+    #[test]
+    fn white_qr_on_transparent_background_decodes() {
+        let qr = draw_qr_styled(&REPOSITORY_QR, 4, 4, [255, 255, 255, 255], [0, 0, 0, 0]);
+        assert_eq!(
+            qr_codes(&qr),
+            vec!["https://github.com/copypastedusername/snippy"]
+        );
+    }
+
+    #[test]
+    fn tiny_one_pixel_module_qr_code_decodes() {
+        let qr = draw_qr_styled(&REPOSITORY_QR, 1, 2, [0, 0, 0, 255], [255, 255, 255, 255]);
+        assert_eq!(
+            qr_codes(&qr),
+            vec!["https://github.com/copypastedusername/snippy"]
+        );
+    }
+
+    #[test]
+    fn low_contrast_and_coloured_qr_codes_decode() {
+        let grey = draw_qr_styled(
+            &REPOSITORY_QR,
+            4,
+            8,
+            [115, 115, 115, 255],
+            [165, 165, 165, 255],
+        );
+        assert_eq!(
+            qr_codes(&grey),
+            vec!["https://github.com/copypastedusername/snippy"]
+        );
+
+        let yellow_on_white = draw_qr_styled(
+            &REPOSITORY_QR,
+            4,
+            8,
+            [255, 255, 0, 255],
+            [255, 255, 255, 255],
+        );
+        assert_eq!(
+            qr_codes(&yellow_on_white),
+            vec!["https://github.com/copypastedusername/snippy"]
+        );
+
+        let blue_on_dark =
+            draw_qr_styled(&REPOSITORY_QR, 4, 8, [0, 0, 255, 255], [20, 20, 20, 255]);
+        assert_eq!(
+            qr_codes(&blue_on_dark),
+            vec!["https://github.com/copypastedusername/snippy"]
+        );
+    }
+
+    #[test]
+    fn dedup_preserves_first_seen_order() {
+        assert_eq!(
+            dedup_preserve_order(vec![
+                "a".to_owned(),
+                "b".to_owned(),
+                "a".to_owned(),
+                "c".to_owned(),
+                "b".to_owned(),
+            ]),
+            vec!["a", "b", "c"]
+        );
     }
 
     #[test]

@@ -418,6 +418,7 @@ pub fn run() {
             commands::finish_drawn,
             commands::scan_capture,
             commands::editor_qr,
+            commands::open_qr_url,
             commands::finish_scan,
             commands::finish_window,
             commands::finish_monitor,

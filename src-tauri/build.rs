@@ -34,6 +34,7 @@ fn main() {
         "open_keyboard_settings",
         "open_output_dir",
         "open_path",
+        "open_qr_url",
         "overlay_metadata",
         "overlay_pixels",
         "overlay_ready",

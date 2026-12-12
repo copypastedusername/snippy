@@ -36,6 +36,7 @@ const el = {
   fillOption: $('fillOption'), fillSwitch: $('fillSwitch'), emojiOption: $('emojiOption'), emojiButton: $('emojiButton'),
   emojiCurrent: $('emojiCurrent'), emojiPicker: $('emojiPicker'), emojiGrid: $('emojiGrid'), emojiInput: $('emojiInput'),
   cropOption: $('cropOption'), ocrOption: $('ocrOption'), ocrLanguage: $('ocrLanguage'), ocrStatus: $('ocrStatus'),
+  copyQrButton: $('copyQrButton'), openQrLinkButton: $('openQrLinkButton'),
   textButton: $('textButton'), zoomLabel: $('zoomLabel'), status: $('status'), undo: $('undoButton'), redo: $('redoButton'),
 };
 const ctx = el.canvas.getContext('2d');
@@ -58,7 +59,7 @@ let ocrRequest = 0; // counts text recognition requests, so only the latest one'
 let selection = null; // index into doc.marks
 let draft = null; // mark being drawn, or { kind: 'crop' | 'move', ... }
 let cropDraft = null;
-let ocr = { active: false, result: null, language: null };
+let ocr = { active: false, result: null, qr: [], language: null };
 let loadGeneration = 0; // counts loaded pictures, so a late text result for an older one is dropped
 let colorPreview = null; // { index, before } while native color picker is open
 
@@ -242,7 +243,7 @@ function render() {
 
 function snapshot() { return { marks: structuredClone(doc.marks), crop: doc.crop && { ...doc.crop }, revision: nextRevision++ }; }
 function commit() {
-  ocr.result = null; // the picture changed, so earlier recognition is stale
+  ocr.result = null; ocr.qr = []; // the picture changed, so earlier recognition is stale
   history.past.push(snapshot());
   if (history.past.length > HISTORY_LIMIT) history.past.shift();
   history.future = [];
@@ -262,7 +263,7 @@ function restore(state) {
   revertColorPreview();
   cancelDraft();
   setEmojiPicker(false);
-  doc.marks = state.marks; doc.crop = state.crop; selection = null; cropDraft = null; ocr.result = null;
+  doc.marks = state.marks; doc.crop = state.crop; selection = null; cropDraft = null; ocr.result = null; ocr.qr = [];
   // Recognised words belong to the picture before the undo; take them off the screen.
   if (ocr.active) void setOcr(false);
   updateOptions();
@@ -694,9 +695,11 @@ async function setOcr(active) {
   if (!active) { el.textLayer.replaceChildren(); window.getSelection()?.removeAllRanges(); return; }
   cancelDraft(); commitTextEditor(); selection = null; render();
   const language = el.ocrLanguage.value;
-  if (ocr.result && ocr.language === language) { layoutTextLayer(); return; }
+  if (ocr.result && ocr.language === language) { layoutTextLayer(); updateQrActions(); return; }
   el.ocrStatus.textContent = 'Reading text…';
   $('copyTextButton').disabled = true;
+  el.copyQrButton.hidden = true;
+  el.openQrLinkButton.hidden = true;
   try {
     // Read what the editor shows, marks and crop included, like the picture that would be saved.
     const a = area();
@@ -720,10 +723,61 @@ async function setOcr(active) {
     el.ocrStatus.textContent = parts.length ? parts.join(' · ') : 'No text or QR code found';
     el.ocrStatus.title = codes.join('\n');
     layoutTextLayer();
+    updateQrActions();
     $('copyTextButton').disabled = !words && !codes.length;
   } catch (error) {
     if (request !== ocrRequest) return;
     el.ocrStatus.textContent = '';
+    el.copyQrButton.hidden = true;
+    el.openQrLinkButton.hidden = true;
+    setStatus(errorText(error), true);
+  }
+}
+
+/** First clean http(s) URL among decoded QR codes, if any. */
+function firstQrUrl(codes) {
+  for (const raw of codes) {
+    const trimmed = String(raw).trim();
+    if (!/^https?:\/\//i.test(trimmed) || /[\s\u0000-\u001f\u007f]/.test(trimmed)) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname && !parsed.username && !parsed.password) {
+        return trimmed;
+      }
+    } catch { /* not a valid URL */ }
+  }
+  return null;
+}
+
+function updateQrActions() {
+  const codes = ocr.qr ?? [];
+  el.copyQrButton.hidden = codes.length === 0;
+  el.copyQrButton.textContent = codes.length === 1 ? 'Copy QR' : `Copy ${codes.length} QR codes`;
+  el.copyQrButton.title = codes.join('\n');
+  const link = firstQrUrl(codes);
+  el.openQrLinkButton.hidden = !link;
+  el.openQrLinkButton.dataset.url = link ?? '';
+  el.openQrLinkButton.title = link ? `Open ${link}` : '';
+}
+
+async function copyQrCodes() {
+  const codes = ocr.qr ?? [];
+  if (!codes.length) return;
+  try {
+    await navigator.clipboard.writeText(codes.join('\n'));
+    setStatus(codes.length === 1 ? 'QR code copied' : `${codes.length} QR codes copied`);
+  } catch (error) {
+    setStatus(errorText(error), true);
+  }
+}
+
+async function openQrLink() {
+  const url = el.openQrLinkButton.dataset.url;
+  if (!url) return;
+  try {
+    await invoke('open_qr_url', { url });
+    setStatus(`Opened ${url}`);
+  } catch (error) {
     setStatus(errorText(error), true);
   }
 }
@@ -887,6 +941,8 @@ function bind() {
   el.textButton.addEventListener('click', () => void setOcr(!ocr.active));
   el.ocrLanguage.addEventListener('change', () => { prefs.ocrLanguage = el.ocrLanguage.value; savePrefs(); ocr.result = null; void setOcr(true); });
   $('copyTextButton').addEventListener('click', copyAllText);
+  el.copyQrButton.addEventListener('click', () => void copyQrCodes());
+  el.openQrLinkButton.addEventListener('click', () => void openQrLink());
   $('copyButton').addEventListener('click', () => void exportImage('copy'));
   $('saveButton').addEventListener('click', () => void exportImage('save'));
   $('saveAsButton').addEventListener('click', () => void exportImage('save-as'));
@@ -923,9 +979,10 @@ async function load() {
     history.past = [snapshot()]; history.future = []; updateHistoryButtons();
     savedRevision = currentRevision(); reportedUnsaved = true; reportUnsaved();
     ocrRequest += 1;
-    selection = null; cropDraft = null; ocr = { active: false, result: null, language: null };
+    selection = null; cropDraft = null; ocr = { active: false, result: null, qr: [], language: null };
     el.textLayer.hidden = true; el.textLayer.replaceChildren(); el.textButton.setAttribute('aria-pressed', 'false');
     el.ocrStatus.textContent = '';
+    updateQrActions();
     updateOptions();
     document.title = 'Snippy | Editor';
     setStatus(info.path ?? 'Unsaved snip — Save stores it in your screenshots folder.');

@@ -520,6 +520,45 @@ pub fn open_directory(path: &Path) -> Result<(), String> {
     open(path)
 }
 
+/// Validates that a string is a plain `http://` or `https://` web URL safe to hand to the browser.
+pub fn validate_web_url(raw: &str) -> Result<&str, String> {
+    const MAX_URL_LEN: usize = 2048;
+    let url = raw.trim();
+    if url.is_empty() || url.len() > MAX_URL_LEN {
+        return Err("Invalid web address".to_owned());
+    }
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("Web address contains disallowed characters".to_owned());
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "Only http:// and https:// links can be opened".to_owned())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Reject embedded credentials (`user:pass@host`) and empty hosts.
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Invalid web address host".to_owned());
+    }
+    let host = if authority.starts_with('[') {
+        authority
+            .strip_prefix('[')
+            .and_then(|s| s.split(']').next())
+            .unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return Err("Invalid web address host".to_owned());
+    }
+    Ok(url)
+}
+
+/// Opens a validated `http://` or `https://` URL in the user's default browser.
+pub fn open_url(raw: &str) -> Result<(), String> {
+    let url = validate_web_url(raw)?;
+    open(Path::new(url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -723,5 +762,24 @@ mod tests {
             .all(|item| item.thumbnail.starts_with("data:image/png;base64,")));
 
         std::fs::remove_dir_all(&directory).unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    #[test]
+    fn validate_web_url_allows_only_clean_http_and_https_links() {
+        use super::validate_web_url;
+        assert_eq!(
+            validate_web_url("https://github.com/copypastedusername/snippy"),
+            Ok("https://github.com/copypastedusername/snippy")
+        );
+        assert_eq!(
+            validate_web_url("  http://localhost:8080/path?q=1#top  "),
+            Ok("http://localhost:8080/path?q=1#top")
+        );
+        assert!(validate_web_url("file:///C:/Windows/notepad.exe").is_err());
+        assert!(validate_web_url("javascript:alert(1)").is_err());
+        assert!(validate_web_url("https://user:pass@example.com").is_err());
+        assert!(validate_web_url("https://example.com/a b").is_err());
+        assert!(validate_web_url("https://example.com/\nfoo").is_err());
+        assert!(validate_web_url("https://").is_err());
     }
 }
