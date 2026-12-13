@@ -414,6 +414,8 @@ pub struct CopiedText {
     pub detail: String,
     /// `#RRGGBB` for a picked colour.
     pub swatch: Option<String>,
+    /// Validated `http://` or `https://` URL decoded from a QR code, for a one-click Open button.
+    pub url: Option<String>,
     #[serde(skip)]
     pub text: String,
 }

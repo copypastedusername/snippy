@@ -33,6 +33,8 @@
   const updateActions = document.getElementById("update-actions");
   const updateNowButton = document.getElementById("update-now");
   const updateLaterButton = document.getElementById("update-later");
+  const linkActions = document.getElementById("link-actions");
+  const openLinkButton = document.getElementById("open-link");
 
   // How long a finished snip stays on screen, from Settings (3, 5 or 10 seconds).
   let previewMs = DEFAULT_PREVIEW_SECONDS * 1000;
@@ -43,6 +45,7 @@
   }
 
   let capturePath = null;
+  let linkUrl = null;
   let dismissDuration = previewMs;
   let dismissTimer = null;
   let pointerInside = false;
@@ -168,6 +171,7 @@
     notificationId += 1;
     clearInteractionState();
     capturePath = typeof result?.path === "string" && result.path ? result.path : null;
+    linkUrl = null;
     const width = Number.isFinite(result?.width) ? result.width : 0;
     const height = Number.isFinite(result?.height) ? result.height : 0;
 
@@ -191,6 +195,7 @@
     textVisual.hidden = true;
     updateVisual.hidden = true;
     updateActions.hidden = true;
+    linkActions.hidden = true;
     makePreviewInteractive(capturePath);
 
     actions.hidden = false;
@@ -208,6 +213,7 @@
     notificationId += 1;
     clearInteractionState();
     capturePath = null;
+    linkUrl = null;
     title.textContent = "Capture failed";
     setDetail(errorMessage(message), true);
     detail.title = errorMessage(message);
@@ -218,6 +224,7 @@
     textVisual.hidden = true;
     updateVisual.hidden = true;
     updateActions.hidden = true;
+    linkActions.hidden = true;
     makePreviewInteractive(null);
 
     actions.hidden = true;
@@ -237,9 +244,10 @@
     notificationId += 1;
     clearInteractionState();
     capturePath = null;
+    linkUrl = typeof copied?.url === "string" && /^https?:\/\//i.test(copied.url) ? copied.url : null;
     title.textContent = copied?.title || "Copied to clipboard";
     setDetail(copied?.detail || "");
-    detail.title = copied?.detail || "";
+    detail.title = linkUrl || copied?.detail || "";
 
     thumbnail.removeAttribute("src");
     thumbnail.hidden = true;
@@ -257,11 +265,14 @@
 
     actions.hidden = true;
     setActionAvailability(false);
+    linkActions.hidden = !linkUrl;
+    openLinkButton.disabled = !linkUrl;
+    openLinkButton.title = linkUrl ? `Open ${linkUrl}` : "";
     card.classList.remove("is-empty", "is-error", "is-update");
 
     actionInFlight = false;
     autoDismiss = true;
-    dismissDuration = previewMs;
+    dismissDuration = linkUrl ? Math.max(previewMs, 5000) : previewMs;
     replayEntrance();
     startDismissTimer();
   }
@@ -270,6 +281,7 @@
     notificationId += 1;
     clearInteractionState();
     capturePath = null;
+    linkUrl = null;
     // "Snippy update" names the app (the logo sits before it); the line below shows the jump,
     // the new version in the accent colour.
     title.textContent = "Snippy update";
@@ -289,6 +301,7 @@
     makePreviewInteractive(null);
 
     actions.hidden = true;
+    linkActions.hidden = true;
     updateActions.hidden = false;
     updateNowButton.disabled = false;
     updateNowButton.textContent = "Update";
@@ -497,6 +510,24 @@
   });
   updateLaterButton.addEventListener("click", () => {
     void dismiss();
+  });
+  openLinkButton.addEventListener("click", () => {
+    if (!linkUrl || actionInFlight) return;
+    const url = linkUrl;
+    const id = notificationId;
+    actionInFlight = true;
+    openLinkButton.disabled = true;
+    pauseDismissTimer();
+    void call("open_qr_url", { url }).then((result) => {
+      if (id !== notificationId) return;
+      if (result.ok) {
+        void dismiss();
+      } else {
+        actionInFlight = false;
+        openLinkButton.disabled = false;
+        setDetail(result.error, true);
+      }
+    });
   });
   closeButton.addEventListener("click", () => {
     void dismiss();

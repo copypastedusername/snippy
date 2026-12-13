@@ -1,10 +1,10 @@
 [package]
 name = "snippy"
-version = "1.0.2"
+version = "0.1.2"
 description = "A Windows screenshot snipping tool"
 authors = ["Snippy contributors"]
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.85"
 
 [lib]
 name = "snippy_lib"
@@ -69,6 +69,7 @@ windows = { version = "0.58", features = [
 minisign-verify = "0.2"
 sha2 = "0.10"
 rqrr = { version = "0.10.1", default-features = false }
+rxing = { version = "0.9", default-features = false, features = ["decoders", "qrcode", "multi_barcode_readers", "encoding_rs"] }
 
 [profile.release]
 # One small exe: whole-program optimisation for size, no unwinding tables, no symbols.

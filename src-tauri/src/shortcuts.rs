@@ -78,7 +78,7 @@ pub fn register(app: &tauri::AppHandle) {
                 Err(error) => {
                     log::warn!("Skipping {} shortcut '{binding}': {error}", mode.as_str());
                     if !binding.trim().is_empty() {
-                        failures.push(format!("{binding} ({error})"));
+                        failures.push(format_failure(binding, &error));
                     }
                 }
             }
@@ -120,11 +120,19 @@ pub fn register(app: &tauri::AppHandle) {
     state
         .print_screen_hotkey
         .store(owns_print_screen, Ordering::Release);
-    // A binding another program holds would otherwise look saved but do nothing.
-    if !failures.is_empty() {
-        if let Err(error) = app.emit("shortcut-errors", &failures) {
-            log::warn!("Could not report hotkey errors: {error}");
-        }
+    // Always emit so turning on "Use only these keys" or changing a conflicting binding clears
+    // any stale error shown from an earlier registration attempt.
+    if let Err(error) = app.emit("shortcut-errors", &failures) {
+        log::warn!("Could not report hotkey errors: {error}");
+    }
+}
+
+/// Formats a shortcut failure for the status bar without leaking raw `HotKey { ... }` debug output.
+fn format_failure(binding: &str, error: &str) -> String {
+    if error.starts_with("HotKey already registered") {
+        binding.to_owned()
+    } else {
+        format!("{binding} ({error})")
     }
 }
 
@@ -230,10 +238,11 @@ fn may_stand_alone(key: Code) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{format_failure, parse};
 
     #[test]
     fn bindings_need_a_modifier_unless_the_key_is_not_for_typing() {
+        assert!(parse("Ctrl+Alt+S").is_ok());
         assert!(parse("Ctrl+Shift+S").is_ok());
         assert!(parse("PrintScreen").is_ok());
         assert!(parse("F9").is_ok());
@@ -242,5 +251,20 @@ mod tests {
         assert!(parse("Space").is_err());
         assert!(parse("Ctrl+Bogus").is_err());
         assert!(parse("Super+Shift+S").is_ok());
+    }
+
+    #[test]
+    fn already_registered_errors_hide_raw_hotkey_debug_dump() {
+        assert_eq!(
+            format_failure(
+                "Ctrl+Alt+S",
+                "HotKey already registered: HotKey { mods: Modifiers(CONTROL | ALT), key: KeyS, id: 123 }"
+            ),
+            "Ctrl+Alt+S"
+        );
+        assert_eq!(
+            format_failure("S", "a key without Ctrl, Alt or Win would block typing it everywhere"),
+            "S (a key without Ctrl, Alt or Win would block typing it everywhere)"
+        );
     }
 }

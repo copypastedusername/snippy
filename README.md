@@ -53,10 +53,10 @@ Windows" remembers the exe's current path: after moving the exe, turn that optio
 
 | Snip | Default hotkey |
 |---|---|
-| Rectangle | `Ctrl+Shift+S` |
-| Free-form | `Ctrl+Shift+D` |
-| Window | `Ctrl+Shift+W` |
-| Full screen | `Ctrl+Shift+F` |
+| Rectangle | `Ctrl+Alt+S` |
+| Free-form | `Ctrl+Alt+D` |
+| Window | `Ctrl+Alt+W` |
+| Full screen | `Ctrl+Alt+F` |
 
 Hotkeys can be changed in Settings. A hotkey needs Ctrl, Shift or Alt, except F1–F24, Print Screen,
 Pause and Scroll Lock, which may be used alone.

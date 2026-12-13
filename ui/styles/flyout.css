@@ -112,12 +112,14 @@ body {
   height: 36px;
 }
 
-.update-actions {
+.update-actions,
+.link-actions {
   justify-content: flex-end;
   gap: 6px;
 }
 
-.update-actions .action {
+.update-actions .action,
+.link-actions .action {
   padding: 4px 14px;
 }
 

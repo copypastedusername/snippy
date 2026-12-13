@@ -15,10 +15,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+    GetWindowRect, IsWindowVisible, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
 };
 
 pub const MAIN: &str = "main";
@@ -470,7 +468,7 @@ fn place_flyout(app: &tauri::AppHandle, size: (i64, i64)) -> Result<(), String> 
             if FLYOUT_GENERATION.load(Ordering::Acquire) != generation {
                 return;
             }
-            if let Err(error) = show_without_focus(&shown) {
+            if let Err(error) = show_without_focus(&shown, generation) {
                 log::warn!("{error}");
             }
         })
@@ -478,15 +476,37 @@ fn place_flyout(app: &tauri::AppHandle, size: (i64, i64)) -> Result<(), String> 
 }
 
 /// Shows a window without activating it, the way notifications appear: the window the user works
-/// in keeps the keyboard. Clicking the window still activates it. Tauri does not see this show, so
-/// the window must be hidden with `hide_natively`.
-fn show_without_focus(window: &tauri::WebviewWindow) -> Result<(), String> {
+/// in keeps the keyboard. Clicking the window still activates it.
+///
+/// Because the flyout is created with `.visible(false)`, wry starts WebView2's controller with
+/// `IsVisible = false` and never updates it on a raw Win32 `ShowWindow`. We therefore toggle both
+/// `ICoreWebView2Controller::SetIsVisible(true)` and `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW |
+/// SWP_NOACTIVATE)` inside `with_webview`, which also raises the flyout above topmost viewers.
+fn show_without_focus(window: &tauri::WebviewWindow, generation: u64) -> Result<(), String> {
     let raw = window
         .hwnd()
         .map_err(|error| format!("Failed to show flyout: {error}"))?;
-    // SAFETY: the handle belongs to this live window; ShowWindow only changes its visibility.
-    let _ = unsafe { ShowWindow(HWND(raw.0), SW_SHOWNOACTIVATE) };
-    Ok(())
+    let hwnd_raw = raw.0 as isize;
+    window
+        .with_webview(move |webview| {
+            if FLYOUT_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
+            // SAFETY: `with_webview` runs on the UI thread with a live WebView2 controller and HWND.
+            unsafe {
+                let _ = webview.controller().SetIsVisible(true);
+                let _ = SetWindowPos(
+                    HWND(hwnd_raw as *mut _),
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        })
+        .map_err(|error| format!("Failed to show flyout webview: {error}"))
 }
 
 pub fn hide_flyout(app: &tauri::AppHandle) -> Result<(), String> {
@@ -513,13 +533,25 @@ pub fn hide_natively(window: &tauri::WebviewWindow) -> bool {
     };
     let hwnd = HWND(raw.0);
     // SAFETY: the handle belongs to this live window; these calls only read or change visibility.
-    unsafe {
+    let was_visible = unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
-            return false;
+            false
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            true
         }
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
-    true
+    };
+    let generation = FLYOUT_GENERATION.load(Ordering::Acquire);
+    let _ = window.with_webview(move |webview| {
+        if FLYOUT_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        // SAFETY: `with_webview` runs on the UI thread with a live WebView2 controller.
+        unsafe {
+            let _ = webview.controller().SetIsVisible(false);
+        }
+    });
+    was_visible
 }
 
 /// Shows the main window once its page has rendered (`main_ready`), or after a timeout if the page

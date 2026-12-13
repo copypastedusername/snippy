@@ -242,19 +242,19 @@ pub struct Config {
 }
 
 fn default_rectangle_hotkey() -> String {
-    "Ctrl+Shift+S".to_owned()
+    "Ctrl+Alt+S".to_owned()
 }
 
 fn default_freeform_hotkey() -> String {
-    "Ctrl+Shift+D".to_owned()
+    "Ctrl+Alt+D".to_owned()
 }
 
 fn default_window_hotkey() -> String {
-    "Ctrl+Shift+W".to_owned()
+    "Ctrl+Alt+W".to_owned()
 }
 
 fn default_fullscreen_hotkey() -> String {
-    "Ctrl+Shift+F".to_owned()
+    "Ctrl+Alt+F".to_owned()
 }
 
 fn default_jpeg_quality() -> u8 {

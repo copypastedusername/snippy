@@ -25,6 +25,7 @@ let shortcutPauseQueue = Promise.resolve();
 let shortcutStatusSeq = 0;
 let statusTimer = null;
 let statusKind = 'loading';
+let shortcutErrorActive = false;
 let windowsShortcutStatus = { win_shift_s_taken: false, win_shift_s_hooked: false, windows_hotkey_off: false, windows_overlay: 'unsupported', print_screen_taken: false, print_screen_by_windows: false, windows_build: null, closed_handler: null, closed_handler_is_snippy: false, links_to_set: [] };
 let readyReported = false;
 /** How long the first paint waits for the recent captures before showing the window anyway. */
@@ -118,6 +119,7 @@ function setStatus(message, kind = 'info') {
     window.clearTimeout(statusTimer);
     statusTimer = null;
   }
+  shortcutErrorActive = false;
   statusKind = kind;
   elements.statusLine.textContent = message;
   // A long message is cut off in the window; hovering shows all of it.
@@ -1020,7 +1022,12 @@ async function setupEventListeners() {
     listenEvent('capture-cancelled', () => showSuccess('Capture cancelled')),
     listenEvent('shortcut-errors', (event) => {
       const failed = Array.isArray(event.payload) ? event.payload.join(', ') : '';
-      if (failed) setStatus(`Hotkey not available, another program may use it: ${failed}`, 'error');
+      if (failed) {
+        setStatus(`Hotkey not available, another program may use it: ${failed}`, 'error');
+        shortcutErrorActive = true;
+      } else if (shortcutErrorActive) {
+        showIdleStatus();
+      }
     }),
     listenEvent('config-changed', (event) => {
       if (pendingWrites > 0) return;
