@@ -11,13 +11,18 @@ const textFont = (size) => `600 ${size}px "Segoe UI", "Segoe UI Emoji", sans-ser
 /** Width of the contrasting text halo in image pixels, shared by canvas drawing and live inputs. */
 const textStrokeWidth = (size) => Math.max(3, size / 7);
 
+/** Resolves a mark's outline colour: explicit pick if set, otherwise the automatic contrasting halo. */
+function outlineStrokeFor(color, outlineColor) {
+  return typeof outlineColor === 'string' && outlineColor.trim() ? outlineColor.trim() : haloFor(color);
+}
+
 /** Styles a live text input/textarea so its colour and outline match `drawMark` while typing. */
-function applyTextInputStyle(element, { color, outline, strokePx }) {
+function applyTextInputStyle(element, { color, outline, outlineColor = null, strokePx }) {
   element.style.color = color;
   element.style.caretColor = color;
   if (outline) {
     element.style.paintOrder = 'stroke fill';
-    element.style.webkitTextStroke = `${strokePx.toFixed(2)}px ${haloFor(color)}`;
+    element.style.webkitTextStroke = `${strokePx.toFixed(2)}px ${outlineStrokeFor(color, outlineColor)}`;
   } else {
     element.style.paintOrder = '';
     element.style.webkitTextStroke = '';
@@ -37,7 +42,7 @@ function strokePath(target, mark, build) {
   target.lineCap = 'round';
   target.lineJoin = 'round';
   if (mark.outline) {
-    target.strokeStyle = haloFor(mark.color);
+    target.strokeStyle = outlineStrokeFor(mark.color, mark.outlineColor);
     target.lineWidth = mark.width + Math.max(3, mark.width * 0.8);
     build(); target.stroke();
   }
@@ -98,7 +103,7 @@ function drawMark(target, mark) {
         const y = mark.y + i * mark.size * 1.2;
         if (mark.outline) {
           target.lineJoin = 'round';
-          target.strokeStyle = haloFor(mark.color);
+          target.strokeStyle = outlineStrokeFor(mark.color, mark.outlineColor);
           target.lineWidth = textStrokeWidth(mark.size);
           target.strokeText(line, mark.x, y);
         }

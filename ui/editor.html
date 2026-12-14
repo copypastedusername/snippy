@@ -38,7 +38,10 @@
     <div id="optionsBar" class="options-bar">
       <div id="colorOptions" class="option" role="radiogroup" aria-label="Colour"></div>
       <label id="widthOption" class="option"><span id="widthLabel">Width</span><input id="widthRange" type="range" min="1" max="24" step="1"><output id="widthValue"></output></label>
-      <label id="outlineOption" class="option toggle"><input id="outlineSwitch" class="switch" type="checkbox"><span>Outline</span></label>
+      <div id="outlineOption" class="option">
+        <label class="toggle"><input id="outlineSwitch" class="switch" type="checkbox"><span>Outline</span></label>
+        <label id="outlineColorSwatch" class="swatch swatch-custom swatch-outline" title="Outline colour (right-click for auto)"><input id="outlineColorInput" type="color" aria-label="Outline colour"></label>
+      </div>
       <label id="fillOption" class="option toggle"><input id="fillSwitch" class="switch" type="checkbox"><span>Fill</span></label>
       <div id="emojiOption" class="option">
         <button id="emojiButton" class="btn" type="button" aria-haspopup="dialog" aria-expanded="false"><span id="emojiCurrent" class="emoji-glyph">👍</span><span>Choose</span></button>

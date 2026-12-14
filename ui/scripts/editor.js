@@ -34,6 +34,7 @@ const el = {
   optionsBar: $('optionsBar'),
   colors: $('colorOptions'), widthOption: $('widthOption'), widthLabel: $('widthLabel'), widthRange: $('widthRange'),
   widthValue: $('widthValue'), outlineOption: $('outlineOption'), outlineSwitch: $('outlineSwitch'),
+  outlineColorSwatch: $('outlineColorSwatch'), outlineColorInput: $('outlineColorInput'),
   fillOption: $('fillOption'), fillSwitch: $('fillSwitch'), emojiOption: $('emojiOption'), emojiButton: $('emojiButton'),
   emojiCurrent: $('emojiCurrent'), emojiPicker: $('emojiPicker'), emojiGrid: $('emojiGrid'), emojiInput: $('emojiInput'),
   cropOption: $('cropOption'), ocrOption: $('ocrOption'), ocrLanguage: $('ocrLanguage'), ocrStatus: $('ocrStatus'),
@@ -44,7 +45,7 @@ const ctx = el.canvas.getContext('2d');
 
 /** Tool settings survive restarts (the Windows tool forgets them). */
 const prefs = Object.assign({
-  tool: 'arrow', color: COLORS[0], width: 4, outline: true, fill: false, textSize: 28, emojiSize: 64,
+  tool: 'arrow', color: COLORS[0], width: 4, outline: true, outlineColor: null, fill: false, textSize: 28, emojiSize: 64,
   emoji: '👍', ocrLanguage: '',
 }, readPrefs());
 
@@ -305,7 +306,13 @@ const highlighterWidth = (setting) => Math.max(12, setting * 4);
 /** The mark the options bar edits: the open text box, or the selected mark in Select mode. */
 function activeStyleTarget() {
   if (textAnchor && !el.textEditor.hidden) {
-    return { type: 'text', color: textAnchor.color, size: textAnchor.size, outline: textAnchor.outline };
+    return {
+      type: 'text',
+      color: textAnchor.color,
+      size: textAnchor.size,
+      outline: textAnchor.outline,
+      outlineColor: textAnchor.outlineColor,
+    };
   }
   return selectedMark();
 }
@@ -333,11 +340,24 @@ function updateOptions() {
   el.widthLabel.textContent = label;
   el.widthRange.min = String(min); el.widthRange.max = String(max); el.widthRange.value = String(value);
   el.widthValue.textContent = String(value);
-  el.outlineSwitch.checked = mark && 'outline' in mark ? mark.outline : prefs.outline;
+  const outlineOn = mark && 'outline' in mark ? mark.outline : prefs.outline;
+  const outlineColor = mark && 'outline' in mark ? (mark.outlineColor ?? null) : prefs.outlineColor;
+  el.outlineSwitch.checked = outlineOn;
+  el.outlineColorSwatch.hidden = !outlineOn;
+  el.outlineColorSwatch.classList.toggle('has-custom', Boolean(outlineColor));
+  el.outlineColorSwatch.style.setProperty('--outline-pick', outlineColor ?? 'transparent');
+  el.outlineColorSwatch.title = outlineColor
+    ? `Outline colour: ${outlineColor} (right-click for auto)`
+    : 'Outline colour: auto (click to pick)';
   el.fillSwitch.checked = mark && 'fill' in mark ? mark.fill : prefs.fill;
   const color = mark?.color ?? prefs.color;
   for (const swatch of el.colors.querySelectorAll('.swatch[data-color]')) swatch.setAttribute('aria-checked', String(swatch.dataset.color === color));
   if (el.customColor && /^#[0-9a-f]{6}$/i.test(color)) el.customColor.value = color;
+  if (el.outlineColorInput) {
+    el.outlineColorInput.value = outlineColor && /^#[0-9a-f]{6}$/i.test(outlineColor)
+      ? outlineColor
+      : (haloFor(color).startsWith('rgba(0,') ? '#000000' : '#ffffff');
+  }
   el.emojiCurrent.textContent = mark?.type === 'emoji' ? mark.char : prefs.emoji;
 }
 
@@ -352,10 +372,10 @@ function setSizePreference(value) {
 
 function revertColorPreview() {
   if (!colorPreview) return;
-  const { index, before } = colorPreview;
+  const { index, field = 'color', before } = colorPreview;
   colorPreview = null;
-  if (doc.marks[index] && 'color' in doc.marks[index]) {
-    doc.marks[index] = { ...doc.marks[index], color: before };
+  if (doc.marks[index] && (field === 'outlineColor' ? 'outline' in doc.marks[index] : field in doc.marks[index])) {
+    doc.marks[index] = { ...doc.marks[index], [field]: before };
     render();
   }
 }
@@ -380,15 +400,16 @@ function buildPalette() {
       return;
     }
     if (selection !== null && doc.marks[selection] && 'color' in doc.marks[selection]) {
-      if (!colorPreview || colorPreview.index !== selection) {
-        colorPreview = { index: selection, before: doc.marks[selection].color };
+      if (!colorPreview || colorPreview.index !== selection || colorPreview.field !== 'color') {
+        revertColorPreview();
+        colorPreview = { index: selection, field: 'color', before: doc.marks[selection].color };
       }
       doc.marks[selection] = { ...doc.marks[selection], color: input.value };
       render();
     }
   });
   input.addEventListener('change', () => {
-    if (colorPreview && doc.marks[colorPreview.index]) {
+    if (colorPreview && colorPreview.field === 'color' && doc.marks[colorPreview.index]) {
       doc.marks[colorPreview.index] = { ...doc.marks[colorPreview.index], color: colorPreview.before };
     }
     colorPreview = null;
@@ -400,11 +421,18 @@ function buildPalette() {
 
 /** Changing an option also restyles the active text editor or selected mark. */
 function setColor(color) { prefs.color = color; savePrefs(); restyleSelection({ color }); updateOptions(); }
+function setOutlineColor(outlineColor) {
+  prefs.outlineColor = outlineColor;
+  savePrefs();
+  restyleSelection({ outlineColor });
+  updateOptions();
+}
 
 function restyleSelection(change) {
   if (textAnchor && !el.textEditor.hidden) {
     if ('color' in change) textAnchor.color = change.color;
     if ('outline' in change) textAnchor.outline = change.outline;
+    if ('outlineColor' in change) textAnchor.outlineColor = change.outlineColor;
     if ('size' in change) textAnchor.size = change.size;
     placeTextEditor();
     updateOptions();
@@ -417,6 +445,7 @@ function restyleSelection(change) {
   const patch = {};
   if ('color' in change && 'color' in mark) patch.color = change.color;
   if ('outline' in change && 'outline' in mark) patch.outline = change.outline;
+  if ('outlineColor' in change && 'outline' in mark) patch.outlineColor = change.outlineColor;
   if ('fill' in change && 'fill' in mark) patch.fill = change.fill;
   if ('size' in change) {
     if (mark.type === 'text' || mark.type === 'emoji') patch.size = change.size;
@@ -483,7 +512,7 @@ function chooseEmoji(char) {
 // ---------- pointer input ----------
 
 function newMark(tool, p) {
-  const base = { color: prefs.color, width: prefs.width, outline: prefs.outline };
+  const base = { color: prefs.color, width: prefs.width, outline: prefs.outline, outlineColor: prefs.outlineColor };
   switch (tool) {
     case 'pen': return { type: 'pen', points: [[p.x, p.y]], ...base };
     case 'highlighter': return { type: 'highlighter', points: [[p.x, p.y]], color: prefs.color, width: highlighterWidth(prefs.width), setting: prefs.width, outline: false };
@@ -640,6 +669,7 @@ function openTextEditor(p, existing = null, index = null) {
     color: existing?.color ?? prefs.color,
     size: existing?.size ?? prefs.textSize,
     outline: existing?.outline ?? prefs.outline,
+    outlineColor: existing ? (existing.outlineColor ?? null) : prefs.outlineColor,
   };
   el.textEditor.value = existing?.text ?? '';
   el.textEditor.hidden = false;
@@ -660,7 +690,12 @@ function placeTextEditor() {
     padding: `${pad}px`,
     fontSize: `${size * view.zoom}px`,
   });
-  applyTextInputStyle(el.textEditor, { color: textAnchor.color, outline: textAnchor.outline, strokePx });
+  applyTextInputStyle(el.textEditor, {
+    color: textAnchor.color,
+    outline: textAnchor.outline,
+    outlineColor: textAnchor.outlineColor,
+    strokePx,
+  });
   autosizeText();
 }
 function autosizeText() {
@@ -672,13 +707,13 @@ function autosizeText() {
 function commitTextEditor() {
   if (el.textEditor.hidden || !textAnchor) return;
   const text = el.textEditor.value.replace(/\s+$/, '');
-  const { x, y, existing, index, color, size, outline } = textAnchor;
+  const { x, y, existing, index, color, size, outline, outlineColor } = textAnchor;
   textAnchor = null; // first, so the blur that hiding the box causes does not commit twice
   el.textEditor.hidden = true;
   if (text) {
     const mark = existing
-      ? { ...existing, text, color, size, outline }
-      : { type: 'text', x, y, text, color, size, outline };
+      ? { ...existing, text, color, size, outline, outlineColor }
+      : { type: 'text', x, y, text, color, size, outline, outlineColor };
     doc.marks.splice(index ?? doc.marks.length, 0, mark);
   }
   const changed = existing
@@ -686,6 +721,7 @@ function commitTextEditor() {
       || color !== existing.color
       || size !== existing.size
       || outline !== existing.outline
+      || (outlineColor ?? null) !== (existing.outlineColor ?? null)
     : Boolean(text);
   // Unchanged text needs no history entry; edited style/text or removed text does.
   if (changed) commit();
@@ -708,6 +744,7 @@ el.textEditor.addEventListener('keydown', (event) => {
       textAnchor.color = textAnchor.existing.color;
       textAnchor.size = textAnchor.existing.size;
       textAnchor.outline = textAnchor.existing.outline;
+      textAnchor.outlineColor = textAnchor.existing.outlineColor ?? null;
     } else {
       el.textEditor.value = '';
     }
@@ -1034,6 +1071,36 @@ function bind() {
     prefs.outline = el.outlineSwitch.checked;
     savePrefs();
     restyleSelection({ outline: prefs.outline });
+    updateOptions();
+  });
+  el.outlineColorInput.addEventListener('input', () => {
+    if (textAnchor && !el.textEditor.hidden) {
+      textAnchor.outlineColor = el.outlineColorInput.value;
+      placeTextEditor();
+      updateOptions();
+      return;
+    }
+    if (selection !== null && doc.marks[selection] && 'outline' in doc.marks[selection]) {
+      if (!colorPreview || colorPreview.index !== selection || colorPreview.field !== 'outlineColor') {
+        revertColorPreview();
+        colorPreview = { index: selection, field: 'outlineColor', before: doc.marks[selection].outlineColor ?? null };
+      }
+      doc.marks[selection] = { ...doc.marks[selection], outlineColor: el.outlineColorInput.value };
+      render();
+    }
+  });
+  el.outlineColorInput.addEventListener('change', () => {
+    if (colorPreview && colorPreview.field === 'outlineColor' && doc.marks[colorPreview.index]) {
+      doc.marks[colorPreview.index] = { ...doc.marks[colorPreview.index], outlineColor: colorPreview.before };
+    }
+    colorPreview = null;
+    setOutlineColor(el.outlineColorInput.value);
+  });
+  el.outlineColorInput.addEventListener('blur', revertColorPreview);
+  el.outlineColorSwatch.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setOutlineColor(null);
   });
   el.fillSwitch.addEventListener('change', () => { prefs.fill = el.fillSwitch.checked; savePrefs(); restyleSelection({ fill: prefs.fill }); });
 }
