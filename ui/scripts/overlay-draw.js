@@ -116,7 +116,9 @@ const OverlayDraw = (() => {
   function selectColour(colour) {
     if (!session) return;
     session.colour = colour;
-    if (textInput) textInput.style.color = colour;
+    if (textInput) {
+      applyTextInputStyle(textInput, { color: colour, outline: true, strokePx: textStrokeWidth(TEXT_CSS) });
+    }
     refreshBar();
   }
 
@@ -288,7 +290,7 @@ const OverlayDraw = (() => {
     textInput.className = 'draw-text';
     textInput.style.left = `${event.clientX}px`;
     textInput.style.top = `${event.clientY - TEXT_CSS / 2}px`;
-    textInput.style.color = session.colour;
+    applyTextInputStyle(textInput, { color: session.colour, outline: true, strokePx: textStrokeWidth(TEXT_CSS) });
     textInput.dataset.x = String(point.x);
     textInput.dataset.y = String(point.y - size / 2);
     textInput.dataset.size = String(size);

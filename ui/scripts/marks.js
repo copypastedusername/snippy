@@ -8,6 +8,22 @@ const PIXEL_BLOCK = 10;
 
 const textFont = (size) => `600 ${size}px "Segoe UI", "Segoe UI Emoji", sans-serif`;
 
+/** Width of the contrasting text halo in image pixels, shared by canvas drawing and live inputs. */
+const textStrokeWidth = (size) => Math.max(3, size / 7);
+
+/** Styles a live text input/textarea so its colour and outline match `drawMark` while typing. */
+function applyTextInputStyle(element, { color, outline, strokePx }) {
+  element.style.color = color;
+  element.style.caretColor = color;
+  if (outline) {
+    element.style.paintOrder = 'stroke fill';
+    element.style.webkitTextStroke = `${strokePx.toFixed(2)}px ${haloFor(color)}`;
+  } else {
+    element.style.paintOrder = '';
+    element.style.webkitTextStroke = '';
+  }
+}
+
 /** A contrasting halo colour for the outline option: dark around light colours and vice versa. */
 function haloFor(color) {
   let hex = String(color || '').replace('#', '').trim();
@@ -83,7 +99,7 @@ function drawMark(target, mark) {
         if (mark.outline) {
           target.lineJoin = 'round';
           target.strokeStyle = haloFor(mark.color);
-          target.lineWidth = Math.max(3, mark.size / 7);
+          target.lineWidth = textStrokeWidth(mark.size);
           target.strokeText(line, mark.x, y);
         }
         target.fillStyle = mark.color;

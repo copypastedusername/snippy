@@ -127,10 +127,11 @@ body {
   background: transparent;
   border: 1px dashed var(--accent);
   outline: none;
-  font-family: "Segoe UI", sans-serif;
+  font-family: "Segoe UI", "Segoe UI Emoji", sans-serif;
   font-weight: 600;
   line-height: 1.2;
   white-space: pre;
+  box-sizing: content-box;
 }
 .text-editor[hidden] { display: none; }
 

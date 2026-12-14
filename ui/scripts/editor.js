@@ -31,6 +31,7 @@ const MAX_ZOOM = 8;
 const $ = (id) => document.getElementById(id);
 const el = {
   stage: $('stage'), sheet: $('sheet'), canvas: $('canvas'), textLayer: $('textLayer'), textEditor: $('textEditor'),
+  optionsBar: $('optionsBar'),
   colors: $('colorOptions'), widthOption: $('widthOption'), widthLabel: $('widthLabel'), widthRange: $('widthRange'),
   widthValue: $('widthValue'), outlineOption: $('outlineOption'), outlineSwitch: $('outlineSwitch'),
   fillOption: $('fillOption'), fillSwitch: $('fillSwitch'), emojiOption: $('emojiOption'), emojiButton: $('emojiButton'),
@@ -301,9 +302,17 @@ function selectedMark() {
 /** The highlighter is drawn four times wider than the width setting (at least 12 px). */
 const highlighterWidth = (setting) => Math.max(12, setting * 4);
 
+/** The mark the options bar edits: the open text box, or the selected mark in Select mode. */
+function activeStyleTarget() {
+  if (textAnchor && !el.textEditor.hidden) {
+    return { type: 'text', color: textAnchor.color, size: textAnchor.size, outline: textAnchor.outline };
+  }
+  return selectedMark();
+}
+
 function updateOptions() {
-  const mark = selectedMark();
-  // With a mark selected, the bar shows that mark's options and values.
+  const mark = activeStyleTarget();
+  // With a mark selected (or text open for editing), the bar shows that mark's options and values.
   const tool = mark ? mark.type : prefs.tool;
   const sized = STROKE_TOOLS.has(tool) || tool === 'text' || tool === 'emoji';
   el.colors.hidden = !(STROKE_TOOLS.has(tool) || tool === 'text');
@@ -334,7 +343,7 @@ function updateOptions() {
 
 /** Which size preference the slider changes for the tool (or selected mark) in use. */
 function setSizePreference(value) {
-  const type = selectedMark()?.type ?? prefs.tool;
+  const type = activeStyleTarget()?.type ?? prefs.tool;
   if (type === 'text') prefs.textSize = value;
   else if (type === 'emoji') prefs.emojiSize = value;
   else prefs.width = value;
@@ -365,6 +374,11 @@ function buildPalette() {
   el.customColor = input;
   // While the picker is dragged the selected mark only previews; the choice is one undo step.
   input.addEventListener('input', () => {
+    if (textAnchor && !el.textEditor.hidden) {
+      textAnchor.color = input.value;
+      placeTextEditor();
+      return;
+    }
     if (selection !== null && doc.marks[selection] && 'color' in doc.marks[selection]) {
       if (!colorPreview || colorPreview.index !== selection) {
         colorPreview = { index: selection, before: doc.marks[selection].color };
@@ -384,10 +398,20 @@ function buildPalette() {
   custom.append(input); el.colors.append(custom);
 }
 
-/** Changing an option also restyles the selected mark, like any drawing app. */
-function setColor(color) { prefs.color = color; savePrefs(); updateOptions(); restyleSelection({ color }); }
+/** Changing an option also restyles the active text editor or selected mark. */
+function setColor(color) { prefs.color = color; savePrefs(); restyleSelection({ color }); updateOptions(); }
 
 function restyleSelection(change) {
+  if (textAnchor && !el.textEditor.hidden) {
+    if ('color' in change) textAnchor.color = change.color;
+    if ('outline' in change) textAnchor.outline = change.outline;
+    if ('size' in change) textAnchor.size = change.size;
+    placeTextEditor();
+    updateOptions();
+    reportUnsaved();
+    el.textEditor.focus();
+    return;
+  }
   if (selection === null) return;
   const mark = doc.marks[selection];
   const patch = {};
@@ -604,46 +628,68 @@ el.canvas.addEventListener('dblclick', (event) => {
 // ---------- text ----------
 
 let textAnchor = null;
+let interactingOptionsBar = false;
 /** `index` is where an edited text mark came from, so it goes back to the same layer. */
 function openTextEditor(p, existing = null, index = null) {
   commitTextEditor();
-  textAnchor = { x: p.x, y: p.y, existing, index };
-  el.textEditor.style.color = existing?.color ?? prefs.color;
+  textAnchor = {
+    x: p.x,
+    y: p.y,
+    existing,
+    index,
+    color: existing?.color ?? prefs.color,
+    size: existing?.size ?? prefs.textSize,
+    outline: existing?.outline ?? prefs.outline,
+  };
   el.textEditor.value = existing?.text ?? '';
   el.textEditor.hidden = false;
+  updateOptions();
   placeTextEditor();
   el.textEditor.focus();
 }
-/** Keeps the text box over its anchor and at the text's size when the zoom changes. */
+/** Keeps the text box over its anchor, at the text's size, and with its live outline preview. */
 function placeTextEditor() {
   if (el.textEditor.hidden || !textAnchor) return;
   const a = area();
-  const size = textAnchor.existing?.size ?? prefs.textSize;
+  const size = textAnchor.size;
+  const strokePx = textStrokeWidth(size) * view.zoom;
+  const pad = textAnchor.outline ? Math.ceil(strokePx / 2) + 1 : 0;
   Object.assign(el.textEditor.style, {
-    left: `${(textAnchor.x - a.x) * view.zoom}px`, top: `${(textAnchor.y - a.y) * view.zoom}px`,
+    left: `${(textAnchor.x - a.x) * view.zoom - pad - 1}px`,
+    top: `${(textAnchor.y - a.y) * view.zoom - pad - 1}px`,
+    padding: `${pad}px`,
     fontSize: `${size * view.zoom}px`,
   });
+  applyTextInputStyle(el.textEditor, { color: textAnchor.color, outline: textAnchor.outline, strokePx });
   autosizeText();
 }
 function autosizeText() {
+  const pad = parseFloat(el.textEditor.style.paddingLeft) || 0;
   el.textEditor.style.width = '0px'; el.textEditor.style.height = '0px';
-  el.textEditor.style.width = `${el.textEditor.scrollWidth + 8}px`;
-  el.textEditor.style.height = `${el.textEditor.scrollHeight}px`;
+  el.textEditor.style.width = `${Math.max(40, el.textEditor.scrollWidth - pad * 2 + 8)}px`;
+  el.textEditor.style.height = `${Math.max(20, el.textEditor.scrollHeight - pad * 2)}px`;
 }
 function commitTextEditor() {
   if (el.textEditor.hidden || !textAnchor) return;
   const text = el.textEditor.value.replace(/\s+$/, '');
-  const { x, y, existing, index } = textAnchor;
+  const { x, y, existing, index, color, size, outline } = textAnchor;
   textAnchor = null; // first, so the blur that hiding the box causes does not commit twice
   el.textEditor.hidden = true;
   if (text) {
     const mark = existing
-      ? { ...existing, text }
-      : { type: 'text', x, y, text, color: prefs.color, size: prefs.textSize, outline: prefs.outline };
+      ? { ...existing, text, color, size, outline }
+      : { type: 'text', x, y, text, color, size, outline };
     doc.marks.splice(index ?? doc.marks.length, 0, mark);
   }
-  // Unchanged text needs no history entry; removed text (emptied box) does.
-  if (existing ? text !== existing.text : Boolean(text)) commit();
+  const changed = existing
+    ? text !== existing.text
+      || color !== existing.color
+      || size !== existing.size
+      || outline !== existing.outline
+    : Boolean(text);
+  // Unchanged text needs no history entry; edited style/text or removed text does.
+  if (changed) commit();
+  updateOptions();
   reportUnsaved();
   render();
 }
@@ -656,10 +702,27 @@ el.textEditor.addEventListener('keydown', (event) => {
     event.preventDefault(); commitTextEditor(); void exportImage(event.shiftKey ? 'save-as' : 'save'); return;
   }
   event.stopPropagation();
-  if (event.key === 'Escape') { el.textEditor.value = textAnchor?.existing?.text ?? ''; commitTextEditor(); }
+  if (event.key === 'Escape') {
+    if (textAnchor?.existing) {
+      el.textEditor.value = textAnchor.existing.text;
+      textAnchor.color = textAnchor.existing.color;
+      textAnchor.size = textAnchor.existing.size;
+      textAnchor.outline = textAnchor.existing.outline;
+    } else {
+      el.textEditor.value = '';
+    }
+    commitTextEditor();
+  }
   if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); commitTextEditor(); }
 });
-el.textEditor.addEventListener('blur', commitTextEditor);
+el.textEditor.addEventListener('blur', (event) => {
+  // Interacting with Colour / Size / Outline in the options bar restyles the open text box
+  // in place instead of committing and discarding the user's change.
+  if (interactingOptionsBar || (event.relatedTarget instanceof Node && el.optionsBar.contains(event.relatedTarget))) {
+    return;
+  }
+  commitTextEditor();
+});
 
 // ---------- crop ----------
 
@@ -948,13 +1011,30 @@ function bind() {
   $('saveAsButton').addEventListener('click', () => void exportImage('save-as'));
   $('applyCropButton').addEventListener('click', applyCrop);
   $('resetCropButton').addEventListener('click', resetCrop);
+  el.optionsBar.addEventListener('pointerdown', (event) => {
+    if (!textAnchor || el.textEditor.hidden) return;
+    if (event.target instanceof Element && event.target.closest('#colorOptions, #widthOption, #outlineOption')) {
+      interactingOptionsBar = true;
+      window.addEventListener('pointerup', () => { interactingOptionsBar = false; }, { once: true });
+      window.addEventListener('pointercancel', () => { interactingOptionsBar = false; }, { once: true });
+    }
+  });
   el.widthRange.addEventListener('input', () => {
     const value = Number(el.widthRange.value);
     setSizePreference(value);
     el.widthValue.textContent = String(value);
+    if (textAnchor && !el.textEditor.hidden) {
+      textAnchor.size = value;
+      placeTextEditor();
+      reportUnsaved();
+    }
   });
   el.widthRange.addEventListener('change', () => restyleSelection({ size: Number(el.widthRange.value) }));
-  el.outlineSwitch.addEventListener('change', () => { prefs.outline = el.outlineSwitch.checked; savePrefs(); restyleSelection({ outline: prefs.outline }); });
+  el.outlineSwitch.addEventListener('change', () => {
+    prefs.outline = el.outlineSwitch.checked;
+    savePrefs();
+    restyleSelection({ outline: prefs.outline });
+  });
   el.fillSwitch.addEventListener('change', () => { prefs.fill = el.fillSwitch.checked; savePrefs(); restyleSelection({ fill: prefs.fill }); });
 }
 
