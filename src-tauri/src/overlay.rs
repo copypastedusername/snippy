@@ -1,22 +1,27 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 use tauri::webview::PageLoadEvent;
 use tauri::window::Color;
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl};
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Foundation::{BOOL, HWND, POINT};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsWindowVisible, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsWindowVisible,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE,
 };
 
 pub const MAIN: &str = "main";
@@ -50,10 +55,49 @@ static MAIN_PAGE_READY: AtomicBool = AtomicBool::new(false);
 static OVERLAY_PREWARM_DONE: AtomicBool = AtomicBool::new(false);
 /// Generation counter incremented on every prepare/hide so late placement checks ignore old snips.
 static OVERLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// True only once the overlay has finished compositing and been revealed opaquely on screen.
+/// While staged at alpha 0 during `prepare_overlay`, this remains false so `capture.rs`'s
+/// `OVERLAY_READY_TIMEOUT` still guards against a stalled WebView2 page.
+static OVERLAY_REVEALED: AtomicBool = AtomicBool::new(false);
+/// Thread ID of Tauri's main UI thread (recorded in `create_windows`), so helpers called from
+/// either sync commands (UI thread) or background workers never deadlock on `run_on_main_thread`.
+static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 /// Generation counter incremented on every flyout show/hide so a queued show cannot resurrect it.
 static FLYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+fn is_main_thread() -> bool {
+    let main = MAIN_THREAD_ID.load(Ordering::Acquire);
+    // SAFETY: `GetCurrentThreadId` has no preconditions.
+    main != 0 && unsafe { GetCurrentThreadId() } == main
+}
+
+/// Runs `task` synchronously on the UI thread: directly inline when already on the UI thread,
+/// otherwise queued via `run_on_main_thread` and awaited up to `timeout`.
+fn run_on_main_sync<T, F>(
+    app: &tauri::AppHandle,
+    timeout: Duration,
+    what: &str,
+    task: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if is_main_thread() {
+        return Ok(task());
+    }
+    let (tx, rx) = mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(task());
+    })
+    .map_err(|error| format!("Failed to schedule {what}: {error}"))?;
+    rx.recv_timeout(timeout)
+        .map_err(|_| format!("Timed out waiting for {what}"))
+}
+
 pub fn create_windows(app: &tauri::App) -> Result<(), String> {
+    // SAFETY: `GetCurrentThreadId` has no preconditions; `setup` always runs on the UI thread.
+    MAIN_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     // One WebView2 profile for every window, next to the rest of Snippy's machine-local data,
     // so the app never scatters folders named after the bundle identifier.
     let profile = crate::config::local_data_dir().join("webview");
@@ -94,9 +138,12 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
             .inner_size(1.0, 1.0)
             .position(-10_000.0, -10_000.0)
             .decorations(false)
-            // No resize borders or shadow: both keep a hidden frame that pushes the content
-            // 8 px right and 1 px down, so the frozen screenshot would not line up with the screen.
+            // No resize borders, shadow, or maximize box: resize borders/shadow shift content by
+            // 8 px, and a maximize box lets Windows maximize the hidden overlay to one monitor
+            // when displays wake from sleep.
             .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
             .shadow(false)
             .always_on_top(true)
             .skip_taskbar(true)
@@ -112,9 +159,8 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
                         .capturing
                         .load(Ordering::Acquire)
                 {
-                    if let Err(error) = window.hide() {
-                        log::warn!("Could not hide the pre-warmed overlay: {error}");
-                    }
+                    let generation = OVERLAY_GENERATION.load(Ordering::Acquire);
+                    hide_overlay_on_main(&window, generation);
                 }
             })
             .build()
@@ -181,10 +227,11 @@ fn disable_transitions(window: &tauri::WebviewWindow) {
 
 pub fn hide_visible_snippy_windows(app: &tauri::AppHandle) -> bool {
     OVERLAY_PREWARM_DONE.store(true, Ordering::Release);
-    OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    OVERLAY_REVEALED.store(false, Ordering::Release);
+    let overlay_gen = OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     FLYOUT_GENERATION.fetch_add(1, Ordering::AcqRel);
 
-    let hide_all = |handle: &tauri::AppHandle| -> bool {
+    let hide_all = move |handle: &tauri::AppHandle| -> bool {
         let mut hidden_any = false;
         for label in [MAIN, OVERLAY, FLYOUT] {
             let Some(window) = handle.get_webview_window(label) else {
@@ -194,11 +241,12 @@ pub fn hide_visible_snippy_windows(app: &tauri::AppHandle) -> bool {
                 hidden_any |= hide_natively(&window);
                 continue;
             }
+            if label == OVERLAY {
+                hidden_any |= hide_overlay_on_main(&window, overlay_gen);
+                continue;
+            }
             if window.is_visible().unwrap_or(false) {
                 hidden_any = true;
-                if label == OVERLAY {
-                    let _ = window.set_always_on_top(false);
-                }
                 if let Err(error) = window.hide() {
                     log::warn!("Could not hide {label} before capture: {error}");
                 }
@@ -209,19 +257,11 @@ pub fn hide_visible_snippy_windows(app: &tauri::AppHandle) -> bool {
 
     // Hide every window synchronously on the UI thread before `HIDE_SETTLE` begins, so BitBlt
     // cannot race queued hides and capture Snippy's own main window or flyout.
-    let (tx, rx) = mpsc::channel();
     let main_app = app.clone();
-    if app
-        .run_on_main_thread(move || {
-            let _ = tx.send(hide_all(&main_app));
-        })
-        .is_ok()
-    {
-        rx.recv_timeout(Duration::from_millis(500))
-            .unwrap_or(false)
-    } else {
-        hide_all(app)
-    }
+    run_on_main_sync(app, Duration::from_millis(500), "hiding Snippy windows", move || {
+        hide_all(&main_app)
+    })
+    .unwrap_or_else(|_| hide_all(app))
 }
 
 fn overlay_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
@@ -229,80 +269,250 @@ fn overlay_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String
         .ok_or_else(|| "Overlay window is unavailable".to_owned())
 }
 
-/// Sizes the hidden overlay over the virtual screen and asks its page to load the new frame. The
-/// page calls `overlay_ready` once the frame is painted, which then shows the window; showing it
-/// earlier would flash the previous capture.
+/// Clears any stale `WS_MAXIMIZE` style or maximized/minimized `WINDOWPLACEMENT` that Windows may
+/// have assigned to the hidden overlay across display sleep/wake transitions, without showing it.
+fn clear_maximized_state(hwnd: HWND, target: RECT) {
+    // SAFETY: `hwnd` is a live window owned by this thread.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (style & WS_MAXIMIZE.0 as isize) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE.0 as isize));
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_ok()
+            && (wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || wp.showCmd == SW_SHOWMINIMIZED.0 as u32)
+        {
+            wp.showCmd = SW_HIDE.0 as u32;
+            wp.rcNormalPosition = target;
+            let _ = SetWindowPlacement(hwnd, &wp);
+        }
+    }
+}
+
+/// Switches the overlay window into its invisible, click-through staging state (`WS_EX_LAYERED`
+/// with `alpha = 0` and `WS_EX_TRANSPARENT`). Unlike `SW_HIDE` or `DWMWA_CLOAK`, Chromium treats
+/// this window as visible, so WebView2 wakes its GPU compositor and commits the full frame to DWM
+/// before anything appears on screen.
+fn set_overlay_staged_invisible(hwnd: HWND) {
+    // SAFETY: `hwnd` is a live window owned by this thread.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let staged = ex | WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
+        if staged != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, staged);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+    }
+}
+
+/// Flips the staged overlay from invisible (`alpha = 0`, click-through) to fully opaque (`alpha =
+/// 255`) and interactive in a single DWM frame without recreating WebView2's DirectComposition
+/// surface.
+fn set_overlay_opaque_interactive(hwnd: HWND) {
+    // SAFETY: `hwnd` is a live window owned by this thread.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = (ex | WS_EX_LAYERED.0 as isize) & !(WS_EX_TRANSPARENT.0 as isize);
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    }
+}
+
+/// Strips staging extended styles once the overlay is hidden so idle memory/DWM overhead is zero.
+fn clear_overlay_staging_styles(hwnd: HWND) {
+    // SAFETY: `hwnd` is a live window owned by this thread.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let cleaned = ex & !(WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize);
+        if cleaned != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleaned);
+        }
+    }
+}
+
+/// Syncs WebView2's controller bounds and visibility with the host overlay HWND.
+fn sync_overlay_webview(window: &tauri::WebviewWindow, width: i32, height: i32, generation: u64) {
+    let _ = window.with_webview(move |webview| {
+        if OVERLAY_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        // SAFETY: `with_webview` runs on the UI thread with a live WebView2 controller.
+        unsafe {
+            let controller = webview.controller();
+            let mut bounds = Default::default();
+            if controller.Bounds(&mut bounds).is_ok() {
+                bounds.left = 0;
+                bounds.top = 0;
+                bounds.right = width.max(1);
+                bounds.bottom = height.max(1);
+                let _ = controller.SetBounds(bounds);
+            }
+            let _ = controller.SetIsVisible(true);
+            let _ = controller.NotifyParentWindowPositionChanged();
+        }
+    });
+}
+
+/// Hides the overlay natively on the UI thread (matching `prepare_overlay`'s native show) and
+/// pauses its WebView2 controller. Returns whether the window was visible.
+fn hide_overlay_on_main(window: &tauri::WebviewWindow, generation: u64) -> bool {
+    let Ok(raw) = window.hwnd() else {
+        return false;
+    };
+    let hwnd = HWND(raw.0);
+    // SAFETY: `hwnd` belongs to this live window on the UI thread.
+    let was_visible = unsafe {
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        visible
+    };
+    clear_overlay_staging_styles(hwnd);
+    let _ = window.with_webview(move |webview| {
+        if OVERLAY_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        // SAFETY: `with_webview` runs on the UI thread with a live WebView2 controller.
+        unsafe {
+            let _ = webview.controller().SetIsVisible(false);
+        }
+    });
+    was_visible
+}
+
+/// Sizes the overlay over the virtual screen in an invisible (`alpha = 0`, click-through) state
+/// with WebView2 marked visible, then asks its page to load and composite the new frame. Because
+/// WebView2 is active while invisible, cold GPU/compositor wake-ups after long AFK complete before
+/// `overlay_ready` reveals a single pixel — eliminating the black flash.
 pub fn prepare_overlay(
     app: &tauri::AppHandle,
     origin: (i32, i32),
     size: (u32, u32),
 ) -> Result<(), String> {
     OVERLAY_PREWARM_DONE.store(true, Ordering::Release);
+    OVERLAY_REVEALED.store(false, Ordering::Release);
     let generation = OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let overlay = overlay_window(app)?;
-    *INTENDED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RECT {
+    let target = RECT {
         left: origin.0,
         top: origin.1,
         right: origin.0 + size.0 as i32,
         bottom: origin.1 + size.1 as i32,
-    });
-    // Run position, size, and `keep_placed` sequentially on the main thread so Tauri's queued
-    // calls never overwrite `keep_placed` and `overlay-refresh` only fires after sizing completes.
-    let (tx, rx) = mpsc::channel();
+    };
+    *INTENDED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(target);
+
+    // Stage the window at alpha 0, place it over the full virtual screen, and wake WebView2 on the
+    // UI thread before emitting `overlay-refresh`.
     let placed_window = overlay.clone();
-    overlay
-        .run_on_main_thread(move || {
-            let result = (|| -> Result<(), String> {
-                let place = |w: &tauri::WebviewWindow| {
-                    w.set_position(PhysicalPosition::new(origin.0, origin.1))
-                        .map_err(|error| format!("Failed to position overlay: {error}"))
-                };
-                place(&placed_window)?;
-                placed_window
-                    .set_size(PhysicalSize::new(size.0, size.1))
-                    .map_err(|error| format!("Failed to size overlay: {error}"))?;
-                place(&placed_window)?;
-                if OVERLAY_GENERATION.load(Ordering::Acquire) == generation {
-                    keep_placed(&placed_window, "prepared");
-                }
-                Ok(())
-            })();
-            let _ = tx.send(result);
-        })
-        .map_err(|error| format!("Failed to schedule overlay placement: {error}"))?;
-    rx.recv_timeout(Duration::from_secs(3))
-        .map_err(|_| "Timed out positioning the overlay".to_owned())??;
+    run_on_main_sync(
+        app,
+        Duration::from_secs(3),
+        "overlay placement",
+        move || -> Result<(), String> {
+        if OVERLAY_GENERATION.load(Ordering::Acquire) != generation {
+            return Ok(());
+        }
+        let raw = placed_window
+            .hwnd()
+            .map_err(|error| format!("Overlay window handle unavailable: {error}"))?;
+        let hwnd = HWND(raw.0);
+        clear_maximized_state(hwnd, target);
+        set_overlay_staged_invisible(hwnd);
+        let width = target.right - target.left;
+        let height = target.bottom - target.top;
+        // SAFETY: `hwnd` is a live window owned by this UI thread; alpha is already 0.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                target.left,
+                target.top,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+            .map_err(|error| format!("Failed to stage overlay window: {error}"))?;
+        }
+        if OVERLAY_GENERATION.load(Ordering::Acquire) == generation {
+            keep_placed(&placed_window, "prepared");
+            sync_overlay_webview(&placed_window, width, height, generation);
+        }
+        Ok(())
+    })??;
     app.emit("overlay-refresh", ())
         .map_err(|error| format!("Failed to refresh overlay: {error}"))
 }
 
 pub fn overlay_visible(app: &tauri::AppHandle) -> bool {
-    overlay_window(app)
-        .ok()
-        .and_then(|overlay| overlay.is_visible().ok())
-        .unwrap_or(false)
+    OVERLAY_REVEALED.load(Ordering::Acquire)
+        && overlay_window(app)
+            .ok()
+            .and_then(|overlay| overlay.is_visible().ok())
+            .unwrap_or(false)
 }
 
 pub fn reveal_overlay(app: &tauri::AppHandle) -> Result<(), String> {
     let overlay = overlay_window(app)?;
     let generation = OVERLAY_GENERATION.load(Ordering::Acquire);
-    overlay
-        .set_always_on_top(true)
-        .map_err(|error| format!("Failed to make overlay topmost: {error}"))?;
-    overlay
-        .show()
-        .map_err(|error| format!("Failed to show overlay: {error}"))?;
-    let focused = overlay
-        .set_focus()
-        .map_err(|error| format!("Failed to focus overlay: {error}"));
     let shown_window = overlay.clone();
-    let _ = overlay.run_on_main_thread(move || {
-        if OVERLAY_GENERATION.load(Ordering::Acquire) == generation {
-            keep_placed(&shown_window, "shown");
+    run_on_main_sync(
+        app,
+        Duration::from_secs(3),
+        "overlay reveal",
+        move || -> Result<(), String> {
+        if OVERLAY_GENERATION.load(Ordering::Acquire) != generation {
+            return Ok(());
         }
-    });
+        let raw = shown_window
+            .hwnd()
+            .map_err(|error| format!("Overlay window handle unavailable: {error}"))?;
+        let hwnd = HWND(raw.0);
+        keep_placed(&shown_window, "shown");
+        // Wait one DWM vsync so the DirectComposition frame committed by WebView2 before
+        // `overlay_ready` is latched before the window becomes opaque.
+        // SAFETY: `DwmFlush` has no pointer/handle preconditions.
+        let _ = unsafe { DwmFlush() };
+        if OVERLAY_GENERATION.load(Ordering::Acquire) != generation {
+            return Ok(());
+        }
+        set_overlay_opaque_interactive(hwnd);
+        // SAFETY: `hwnd` is a live window owned by this UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+        OVERLAY_REVEALED.store(true, Ordering::Release);
+        if let Err(error) = shown_window.set_focus() {
+            log::warn!("Failed to focus overlay: {error}");
+        }
+        Ok(())
+    })??;
+
     // Windows may still move or rescale the window a moment later (displays waking up, a DPI
     // change), so look again shortly after.
     let late = overlay.clone();
@@ -312,21 +522,21 @@ pub fn reveal_overlay(app: &tauri::AppHandle) -> Result<(), String> {
             for delay in OVERLAY_RECHECKS {
                 std::thread::sleep(delay);
                 if OVERLAY_GENERATION.load(Ordering::Acquire) != generation
-                    || !late.is_visible().unwrap_or(false)
+                    || !OVERLAY_REVEALED.load(Ordering::Acquire)
                 {
                     return;
                 }
                 let check_window = late.clone();
                 let _ = late.run_on_main_thread(move || {
                     if OVERLAY_GENERATION.load(Ordering::Acquire) == generation
-                        && check_window.is_visible().unwrap_or(false)
+                        && OVERLAY_REVEALED.load(Ordering::Acquire)
                     {
                         keep_placed(&check_window, "settled");
                     }
                 });
             }
         });
-    focused
+    Ok(())
 }
 
 /// Where the overlay must be (physical pixels): the whole captured desktop. Kept per snip.
@@ -368,6 +578,8 @@ fn keep_placed(window: &tauri::WebviewWindow, moment: &str) {
             target.bottom - target.top,
             attempt + 1
         );
+        let width = target.right - target.left;
+        let height = target.bottom - target.top;
         // SAFETY: as above; the call only moves and sizes this window.
         let _ = unsafe {
             SetWindowPos(
@@ -375,30 +587,51 @@ fn keep_placed(window: &tauri::WebviewWindow, moment: &str) {
                 None,
                 target.left,
                 target.top,
-                target.right - target.left,
-                target.bottom - target.top,
+                width,
+                height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )
         };
+        let _ = window.with_webview(move |webview| {
+            // SAFETY: `with_webview` runs on the UI thread with a live WebView2 controller.
+            unsafe {
+                let controller = webview.controller();
+                let mut bounds = Default::default();
+                if controller.Bounds(&mut bounds).is_ok() {
+                    bounds.left = 0;
+                    bounds.top = 0;
+                    bounds.right = width.max(1);
+                    bounds.bottom = height.max(1);
+                    let _ = controller.SetBounds(bounds);
+                }
+                let _ = controller.NotifyParentWindowPositionChanged();
+            }
+        });
     }
 }
 
 pub fn hide_overlay(app: &tauri::AppHandle) -> Result<(), String> {
-    OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    OVERLAY_REVEALED.store(false, Ordering::Release);
+    let generation = OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     *INTENDED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     let Some(overlay) = app.get_webview_window(OVERLAY) else {
         return Ok(());
     };
-    let topmost_result = overlay.set_always_on_top(false);
-    let hide_result = overlay.hide();
+    let target = overlay.clone();
+    if run_on_main_sync(app, Duration::from_millis(500), "hiding overlay", move || {
+        let _ = hide_overlay_on_main(&target, generation);
+    })
+    .is_err()
+    {
+        let _ = hide_overlay_on_main(&overlay, generation);
+    }
     // The page drops its copies of the frame (tens of MB on large desktops) until the next snip.
     if let Err(error) = app.emit("overlay-reset", ()) {
         log::warn!("Could not reset the overlay page: {error}");
     }
-    topmost_result.map_err(|error| format!("Failed to release overlay topmost state: {error}"))?;
-    hide_result.map_err(|error| format!("Failed to hide overlay: {error}"))
+    Ok(())
 }
 
 pub fn show_flyout(app: &tauri::AppHandle) -> Result<(), String> {

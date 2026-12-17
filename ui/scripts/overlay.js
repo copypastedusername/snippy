@@ -1447,6 +1447,61 @@ function releaseFrame() {
   setInFlight(false);
 }
 
+/**
+ * Waits until Chromium's GPU/compositor pipeline has actually rasterized and committed the painted
+ * overlay frame while the window is staged invisibly at alpha 0. Prevents cold-wake black flashes
+ * after long AFK or display sleep while keeping hot snips to ~16–32 ms.
+ */
+function waitForPaintedFrame(sequence) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let firstFrame = 0;
+    let secondFrame = 0;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallback);
+      if (firstFrame) cancelAnimationFrame(firstFrame);
+      if (secondFrame) cancelAnimationFrame(secondFrame);
+      resolve();
+    };
+    // Flush Skia's GPU command buffer for the 2D canvas so a cold GPU wake finishes uploading the
+    // desktop frame before we commit.
+    try {
+      context.getImageData(0, 0, 1, 1);
+    } catch {
+      // Ignore readback failures; double-rAF still paces the compositor commit.
+    }
+    // If rAF is somehow throttled (e.g. a broken driver), never block past 2 s (well under Rust's
+    // 6 s OVERLAY_READY_TIMEOUT). On a healthy visible WebView2, double-rAF resolves immediately
+    // once the compositor commits the frame.
+    const fallback = setTimeout(done, 2000);
+    firstFrame = requestAnimationFrame(() => {
+      firstFrame = 0;
+      if (sequence !== state.refreshSequence) {
+        done();
+        return;
+      }
+      const prev = state.metrics.rect;
+      updateCanvasMetrics();
+      const next = state.metrics.rect;
+      if (
+        prev.width !== next.width
+        || prev.height !== next.height
+        || prev.left !== next.left
+        || prev.top !== next.top
+      ) {
+        positionToolbar(preferredMonitor(), true);
+        redraw();
+      }
+      secondFrame = requestAnimationFrame(() => {
+        secondFrame = 0;
+        done();
+      });
+    });
+  });
+}
+
 async function refreshOverlay(isInitialLoad = false) {
   dropFocus();
   const sequence = state.refreshSequence + 1;
@@ -1516,9 +1571,13 @@ async function refreshOverlay(isInitialLoad = false) {
     refreshAccent();
     updateModeControls();
     positionToolbar(preferredMonitor(), true);
-    // Paint synchronously (the window is still hidden, where animation frames may be paused),
-    // then let the backend show the window so the previous capture never flashes.
+    // Paint and wait for Chromium's GPU compositor to commit the frame while staged at alpha 0,
+    // then let the backend flip the overlay opaque in a single DWM frame.
     redraw();
+    await waitForPaintedFrame(sequence);
+    if (sequence !== state.refreshSequence) {
+      return;
+    }
     await invoke('overlay_ready', { session: meta.session });
   } catch (error) {
     if (sequence !== state.refreshSequence) {
