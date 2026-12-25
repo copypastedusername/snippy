@@ -347,6 +347,27 @@ pub fn pixels(app: &tauri::AppHandle, id: Option<u64>) -> Result<Vec<u8>, String
     Ok(document_image(app, id)?.2.as_raw().clone())
 }
 
+/// Pushes the active editor document straight into the editor's WebView2 SharedBuffer without
+/// cloning it. Must be called on the UI thread (returns `false` when unavailable).
+pub fn push_frame(app: &tauri::AppHandle, document_id: u64) -> bool {
+    let Some(window) = app.get_webview_window(EDITOR) else {
+        return false;
+    };
+    let state = app.state::<AppState>();
+    let Ok(guard) = state.editor.lock() else {
+        return false;
+    };
+    let Some(doc) = guard.as_ref().filter(|doc| doc.id == document_id) else {
+        return false;
+    };
+    let width = doc.image.width();
+    let height = doc.image.height();
+    let metadata = format!(
+        r#"{{"kind":"editor","document":{document_id},"width":{width},"height":{height}}}"#
+    );
+    crate::overlay::post_shared_buffer_on_main(&window, doc.image.as_raw(), &metadata)
+}
+
 /// What to do with the edited image the page sends back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportAction {

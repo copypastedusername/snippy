@@ -35,6 +35,7 @@ fn main() {
         "open_output_dir",
         "open_path",
         "open_qr_url",
+        "open_support_url",
         "overlay_metadata",
         "overlay_pixels",
         "overlay_ready",

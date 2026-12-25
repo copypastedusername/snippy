@@ -98,7 +98,6 @@ const elements = {
   outputFolder: document.getElementById('outputFolder'),
   formatSelect: document.getElementById('formatSelect'),
   qualityRow: document.getElementById('qualityRow'),
-  qualityDivider: document.querySelector('.quality-divider'),
   qualityRange: document.getElementById('qualityRange'),
   qualityValue: document.getElementById('qualityValue'),
   filenamePattern: document.getElementById('filenamePattern'),
@@ -294,7 +293,6 @@ function filenameExample(pattern, format) {
 function updateOutputDetails() {
   const isJpeg = config.output.format === 'jpeg';
   elements.qualityRow.hidden = !isJpeg;
-  elements.qualityDivider.hidden = !isJpeg;
   elements.qualityValue.value = String(config.output.jpeg_quality);
   elements.qualityValue.textContent = String(config.output.jpeg_quality);
   elements.filenamePreview.textContent = `Preview: ${filenameExample(config.output.filename_pattern, config.output.format)}`;
@@ -929,6 +927,7 @@ function bindUi() {
   document.getElementById('openFolderButton').addEventListener('click', () => { void call('open_output_dir'); });
   document.getElementById('openSettingsFolderButton').addEventListener('click', () => { void call('open_output_dir'); });
   document.getElementById('recentFolderButton').addEventListener('click', () => { void call('open_output_dir'); });
+  document.getElementById('supportCoffeeButton').addEventListener('click', () => { void call('open_support_url'); });
   document.getElementById('newSnipButton').addEventListener('click', () => {
     void call('start_snip', { mode: currentMode, delay: config?.capture?.delay_seconds ?? null });
   });

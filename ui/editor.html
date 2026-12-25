@@ -29,10 +29,11 @@
       <button id="redoButton" class="tool" type="button" title="Redo (Ctrl+Y)" aria-label="Redo"><svg class="icon"><use href="icons.svg#redo"></use></svg></button>
       <span class="separator" aria-hidden="true"></span>
       <button id="textButton" class="tool wide" type="button" title="Find text in the image (O)" aria-pressed="false"><svg class="icon"><use href="icons.svg#text-scan"></use></svg><span>Text</span></button>
-      <span class="spacer"></span>
-      <button id="copyButton" class="btn subtle" type="button" title="Copy image (Ctrl+C)"><svg class="icon" width="16" height="16"><use href="icons.svg#copy"></use></svg><span>Copy</span></button>
-      <button id="saveAsButton" class="btn subtle" type="button" title="Save as… (Ctrl+Shift+S)"><span>Save as…</span></button>
-      <button id="saveButton" class="btn accent" type="button" title="Save a copy next to the original (Ctrl+S)"><svg class="icon" width="16" height="16"><use href="icons.svg#save"></use></svg><span>Save</span></button>
+      <div class="toolbar-actions">
+        <button id="copyButton" class="btn" type="button" title="Copy image (Ctrl+C)"><svg class="icon" width="16" height="16"><use href="icons.svg#copy"></use></svg><span>Copy</span></button>
+        <button id="saveAsButton" class="btn" type="button" title="Save as… (Ctrl+Shift+S)"><span>Save as…</span></button>
+        <button id="saveButton" class="btn accent" type="button" title="Save a copy next to the original (Ctrl+S)"><svg class="icon" width="16" height="16"><use href="icons.svg#save"></use></svg><span>Save</span></button>
+      </div>
     </header>
 
     <div id="optionsBar" class="options-bar">
@@ -41,6 +42,7 @@
       <div id="outlineOption" class="option">
         <label class="toggle"><input id="outlineSwitch" class="switch" type="checkbox"><span>Outline</span></label>
         <label id="outlineColorSwatch" class="swatch swatch-custom swatch-outline" title="Outline colour (right-click for auto)"><input id="outlineColorInput" type="color" aria-label="Outline colour"></label>
+        <button id="outlineAutoButton" class="btn subtle chip-btn" type="button" title="Reset outline colour to automatic contrast" hidden>Auto</button>
       </div>
       <label id="fillOption" class="option toggle"><input id="fillSwitch" class="switch" type="checkbox"><span>Fill</span></label>
       <div id="emojiOption" class="option">
@@ -58,7 +60,6 @@
         <button id="openQrLinkButton" class="btn" type="button" hidden>Open link</button>
         <span id="ocrStatus" class="hint"></span>
       </div>
-      <span class="spacer"></span>
       <span id="zoomLabel" class="hint" title="Ctrl + mouse wheel to zoom, 0 to fit"></span>
     </div>
 

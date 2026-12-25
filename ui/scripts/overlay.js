@@ -4,11 +4,73 @@ const tauri = window.__TAURI__;
 const invoke = tauri?.core?.invoke;
 const listen = tauri?.event?.listen;
 
+const frameCanvas = document.getElementById('frameCanvas');
+const frameContext = frameCanvas.getContext('2d', { alpha: false });
 const canvas = document.getElementById('overlayCanvas');
-const context = canvas.getContext('2d', { alpha: false });
+const context = canvas.getContext('2d');
 const toolbar = document.getElementById('toolbar');
 const closeButton = document.getElementById('closeButton');
 const modeButtons = [...document.querySelectorAll('.tool-button[data-mode]')];
+
+// Zero-copy WebView2 SharedBuffer receiver (registered before DOMContentLoaded so no frame is missed).
+let pendingSharedFrame = null;
+const sharedFrameWaiters = new Set();
+
+function releaseSharedBuffer(buffer) {
+  if (!buffer) return;
+  try {
+    window.chrome?.webview?.releaseBuffer?.(buffer);
+  } catch {
+    // Buffer already detached/released.
+  }
+}
+
+window.chrome?.webview?.addEventListener('sharedbufferreceived', (event) => {
+  let meta = event.additionalData;
+  if (typeof meta === 'string') {
+    try { meta = JSON.parse(meta); } catch { meta = null; }
+  }
+  const buffer = event.getBuffer?.();
+  if (!buffer) return;
+  if (meta?.kind !== 'overlay') {
+    return;
+  }
+  if (pendingSharedFrame?.buffer) {
+    releaseSharedBuffer(pendingSharedFrame.buffer);
+  }
+  pendingSharedFrame = { meta, buffer };
+  for (const notify of sharedFrameWaiters) notify();
+});
+
+function takeSharedFrame(sessionId, timeoutMs = 150) {
+  if (!window.chrome?.webview) return Promise.resolve(null);
+  const consume = () => {
+    if (pendingSharedFrame && pendingSharedFrame.meta?.session === sessionId) {
+      const hit = pendingSharedFrame;
+      pendingSharedFrame = null;
+      return hit.buffer;
+    }
+    return null;
+  };
+  const immediate = consume();
+  if (immediate) return Promise.resolve(immediate);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sharedFrameWaiters.delete(onBuffer);
+      resolve(buffer);
+    };
+    const onBuffer = () => {
+      const hit = consume();
+      if (hit) finish(hit);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    sharedFrameWaiters.add(onBuffer);
+  });
+}
 
 const MODES = new Set(['rectangle', 'freeform', 'window', 'fullscreen']);
 const LOUPE_SIZE = 108;
@@ -26,6 +88,7 @@ const state = {
   meta: null,
   frameCanvas: null,
   framePixels: null,
+  sharedBuffer: null,
   mode: 'rectangle',
   metrics: {
     rect: { left: 0, top: 0, width: 1, height: 1 },
@@ -390,18 +453,24 @@ function revealRectangle(rectangle) {
   if (!state.frameCanvas || rectangle.width <= 0 || rectangle.height <= 0) {
     return;
   }
-
-  context.drawImage(
-    state.frameCanvas,
-    rectangle.x,
-    rectangle.y,
-    rectangle.width,
-    rectangle.height,
-    rectangle.x,
-    rectangle.y,
-    rectangle.width,
-    rectangle.height,
-  );
+  // When Draw mode is inactive, punching a transparent hole reveals `#frameCanvas` directly with
+  // zero pixel copy. During Draw mode, copy only the selection rectangle so pixelate (`blur`) can
+  // sample real underlying screenshot pixels on `overlayCanvas`.
+  if (OverlayDraw.isActive()) {
+    context.drawImage(
+      state.frameCanvas,
+      rectangle.x,
+      rectangle.y,
+      rectangle.width,
+      rectangle.height,
+      rectangle.x,
+      rectangle.y,
+      rectangle.width,
+      rectangle.height,
+    );
+  } else {
+    context.clearRect(rectangle.x, rectangle.y, rectangle.width, rectangle.height);
+  }
 }
 
 function beginImagePath(points, closePath) {
@@ -422,10 +491,10 @@ function revealFreeform(points) {
 
   context.save();
   context.setTransform(1, 0, 0, 1, 0, 0);
+  context.globalCompositeOperation = 'destination-out';
   beginImagePath(points, true);
   // Even-odd, like the backend's mask: a loop drawn twice shows exactly what will be saved.
-  context.clip('evenodd');
-  context.drawImage(state.frameCanvas, 0, 0);
+  context.fill('evenodd');
   context.restore();
 }
 
@@ -831,8 +900,7 @@ function redraw() {
 
   context.save();
   context.setTransform(1, 0, 0, 1, 0, 0);
-  context.imageSmoothingEnabled = false;
-  context.drawImage(state.frameCanvas, 0, 0);
+  context.clearRect(0, 0, canvas.width, canvas.height);
   context.fillStyle = 'rgba(0, 0, 0, 0.42)';
   context.fillRect(0, 0, canvas.width, canvas.height);
   context.restore();
@@ -1435,6 +1503,10 @@ function releaseFrame() {
   state.frameCanvas = null;
   state.snapFrame = null;
   state.framePixels = null;
+  if (state.sharedBuffer) {
+    releaseSharedBuffer(state.sharedBuffer);
+    state.sharedBuffer = null;
+  }
   state.pointerImage = null;
   state.pointerEdge = null;
   state.pointerCss = null;
@@ -1442,6 +1514,8 @@ function releaseFrame() {
   state.hoveredMonitor = null;
   state.altHeld = false;
   state.altHover = null;
+  frameCanvas.width = 1;
+  frameCanvas.height = 1;
   canvas.width = 1;
   canvas.height = 1;
   setInFlight(false);
@@ -1465,9 +1539,10 @@ function waitForPaintedFrame(sequence) {
       if (secondFrame) cancelAnimationFrame(secondFrame);
       resolve();
     };
-    // Flush Skia's GPU command buffer for the 2D canvas so a cold GPU wake finishes uploading the
+    // Flush Skia's GPU command buffer for both layers so a cold GPU wake finishes uploading the
     // desktop frame before we commit.
     try {
+      frameContext.getImageData(0, 0, 1, 1);
       context.getImageData(0, 0, 1, 1);
     } catch {
       // Ignore readback failures; double-rAF still paces the compositor commit.
@@ -1513,9 +1588,11 @@ async function refreshOverlay(isInitialLoad = false) {
     if (sequence !== state.refreshSequence) {
       return;
     }
-    const pixelBuffer = await invoke('overlay_pixels', { session: meta.session });
+    const sharedBuffer = await takeSharedFrame(meta.session);
+    const pixelBuffer = sharedBuffer ?? await invoke('overlay_pixels', { session: meta.session });
 
     if (sequence !== state.refreshSequence) {
+      if (sharedBuffer) releaseSharedBuffer(sharedBuffer);
       return;
     }
 
@@ -1523,15 +1600,18 @@ async function refreshOverlay(isInitialLoad = false) {
     const height = Math.max(1, Math.trunc(meta.height));
     const pixels = new Uint8ClampedArray(pixelBuffer);
     if (pixels.byteLength !== width * height * 4) {
+      if (sharedBuffer) releaseSharedBuffer(sharedBuffer);
       throw new Error(
         'Unexpected overlay pixel buffer length: ' + String(pixels.byteLength),
       );
     }
 
-    const nextFrame = document.createElement('canvas');
-    nextFrame.width = width;
-    nextFrame.height = height;
-    const frameContext = nextFrame.getContext('2d', { alpha: false });
+    if (state.sharedBuffer) {
+      releaseSharedBuffer(state.sharedBuffer);
+      state.sharedBuffer = null;
+    }
+    frameCanvas.width = width;
+    frameCanvas.height = height;
     const imageData = new ImageData(pixels, width, height);
     frameContext.putImageData(imageData, 0, 0);
 
@@ -1544,7 +1624,8 @@ async function refreshOverlay(isInitialLoad = false) {
       windows: meta.windows ?? [],
       regions: meta.regions ?? [],
     };
-    state.frameCanvas = nextFrame;
+    state.frameCanvas = frameCanvas;
+    state.sharedBuffer = sharedBuffer;
     state.framePixels = imageData.data;
     state.snapFrame = prepareSnapFrame({
       pixels: imageData.data,

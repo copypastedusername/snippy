@@ -8,6 +8,63 @@ const tauri = window.__TAURI__;
 const invoke = tauri?.core?.invoke;
 const listen = tauri?.event?.listen;
 
+// Zero-copy WebView2 SharedBuffer receiver for editor images (falls back to `editor_pixels` IPC).
+let pendingSharedEditorFrame = null;
+const sharedEditorWaiters = new Set();
+
+function releaseSharedBuffer(buffer) {
+  if (!buffer) return;
+  try {
+    window.chrome?.webview?.releaseBuffer?.(buffer);
+  } catch {
+    // Already released or detached.
+  }
+}
+
+window.chrome?.webview?.addEventListener('sharedbufferreceived', (event) => {
+  let meta = event.additionalData;
+  if (typeof meta === 'string') {
+    try { meta = JSON.parse(meta); } catch { meta = null; }
+  }
+  const buffer = event.getBuffer?.();
+  if (!buffer || meta?.kind !== 'editor') return;
+  if (pendingSharedEditorFrame?.buffer) {
+    releaseSharedBuffer(pendingSharedEditorFrame.buffer);
+  }
+  pendingSharedEditorFrame = { meta, buffer };
+  for (const notify of sharedEditorWaiters) notify();
+});
+
+function takeSharedEditorFrame(documentId, timeoutMs = 150) {
+  if (!window.chrome?.webview) return Promise.resolve(null);
+  const consume = () => {
+    if (pendingSharedEditorFrame && pendingSharedEditorFrame.meta?.document === documentId) {
+      const hit = pendingSharedEditorFrame;
+      pendingSharedEditorFrame = null;
+      return hit.buffer;
+    }
+    return null;
+  };
+  const immediate = consume();
+  if (immediate) return Promise.resolve(immediate);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sharedEditorWaiters.delete(onBuffer);
+      resolve(buffer);
+    };
+    const onBuffer = () => {
+      const hit = consume();
+      if (hit) finish(hit);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    sharedEditorWaiters.add(onBuffer);
+  });
+}
+
 const PREFS_KEY = 'snippy-editor';
 const COLORS = ['#ff3b30', '#ff9500', '#ffcc00', '#34c759', '#0a84ff', '#af52de', '#ffffff', '#1c1c1e'];
 const EMOJI = [
@@ -47,7 +104,7 @@ const el = {
   optionsBar: $('optionsBar'),
   colors: $('colorOptions'), widthOption: $('widthOption'), widthLabel: $('widthLabel'), widthRange: $('widthRange'),
   widthValue: $('widthValue'), outlineOption: $('outlineOption'), outlineSwitch: $('outlineSwitch'),
-  outlineColorSwatch: $('outlineColorSwatch'), outlineColorInput: $('outlineColorInput'),
+  outlineColorSwatch: $('outlineColorSwatch'), outlineColorInput: $('outlineColorInput'), outlineAutoButton: $('outlineAutoButton'),
   fillOption: $('fillOption'), fillSwitch: $('fillSwitch'), emojiOption: $('emojiOption'), emojiButton: $('emojiButton'),
   emojiCurrent: $('emojiCurrent'), emojiPicker: $('emojiPicker'), emojiGrid: $('emojiGrid'), emojiInput: $('emojiInput'),
   cropOption: $('cropOption'), ocrOption: $('ocrOption'), ocrLanguage: $('ocrLanguage'), ocrStatus: $('ocrStatus'),
@@ -260,16 +317,34 @@ function updateOptions() {
   el.widthValue.textContent = String(value);
   const outlineOn = mark && 'outline' in mark ? mark.outline : prefs.outline;
   const outlineColor = mark && 'outline' in mark ? (mark.outlineColor ?? null) : prefs.outlineColor;
+  const color = mark?.color ?? prefs.color;
+  const autoHex = haloFor(color).startsWith('rgba(0,') ? '#1c1c1e' : '#ffffff';
   el.outlineSwitch.checked = outlineOn;
   el.outlineColorSwatch.hidden = !outlineOn;
   el.outlineColorSwatch.classList.toggle('has-custom', Boolean(outlineColor));
-  el.outlineColorSwatch.style.setProperty('--outline-pick', outlineColor ?? 'transparent');
+  el.outlineColorSwatch.style.setProperty('--outline-auto', autoHex);
+  if (outlineColor) {
+    el.outlineColorSwatch.style.setProperty('--outline-pick', outlineColor);
+  } else {
+    el.outlineColorSwatch.style.removeProperty('--outline-pick');
+  }
   el.outlineColorSwatch.title = outlineColor
     ? `Outline colour: ${outlineColor} (right-click for auto)`
     : 'Outline colour: auto (click to pick)';
+  el.outlineAutoButton.hidden = !(outlineOn && Boolean(outlineColor));
   el.fillSwitch.checked = mark && 'fill' in mark ? mark.fill : prefs.fill;
-  const color = mark?.color ?? prefs.color;
   for (const swatch of el.colors.querySelectorAll('.swatch[data-color]')) swatch.setAttribute('aria-checked', String(swatch.dataset.color === color));
+  const isCustomColor = !COLORS.includes(color);
+  if (el.customColorSwatch) {
+    el.customColorSwatch.classList.toggle('has-custom', isCustomColor);
+    el.customColorSwatch.setAttribute('aria-checked', String(isCustomColor));
+    el.customColorSwatch.dataset.contrast = swatchContrast(color);
+    el.customColorSwatch.style.setProperty('--active-color', color);
+    if (el.activeColorHex) el.activeColorHex.textContent = color.toUpperCase();
+    el.customColorSwatch.title = isCustomColor
+      ? `Active custom colour: ${color.toUpperCase()} (click to change)`
+      : `Active colour: ${color.toUpperCase()} (click for custom RGB)`;
+  }
   if (el.customColor && /^#[0-9a-f]{6}$/i.test(color)) el.customColor.value = color;
   if (el.outlineColorInput) {
     el.outlineColorInput.value = outlineColor && /^#[0-9a-f]{6}$/i.test(outlineColor)
@@ -294,24 +369,36 @@ function revertColorPreview() {
   colorPreview = null;
   if (doc.marks[index] && (field === 'outlineColor' ? 'outline' in doc.marks[index] : field in doc.marks[index])) {
     doc.marks[index] = { ...doc.marks[index], [field]: before };
+    updateOptions();
     render();
   }
 }
 
 function buildPalette() {
-  for (const color of COLORS) {
-    const swatch = document.createElement('button');
-    swatch.type = 'button'; swatch.className = 'swatch'; swatch.dataset.color = color;
-    swatch.style.background = color; swatch.setAttribute('role', 'radio'); swatch.title = color;
-    swatch.addEventListener('click', () => setColor(color));
-    el.colors.append(swatch);
-  }
-  const custom = document.createElement('label');
-  custom.className = 'swatch swatch-custom'; custom.title = 'Any colour';
+  const active = document.createElement('label');
+  active.className = 'active-color-pill swatch-custom';
+  active.setAttribute('role', 'radio');
+  active.setAttribute('aria-label', 'Active colour, click for custom colour');
+  el.customColorSwatch = active;
+
+  const hexLabel = document.createElement('span');
+  hexLabel.className = 'active-color-hex';
+  el.activeColorHex = hexLabel;
+
+  const caret = document.createElement('span');
+  caret.className = 'active-color-caret';
+  caret.setAttribute('aria-hidden', 'true');
+
   const input = document.createElement('input'); input.type = 'color';
   el.customColor = input;
   // While the picker is dragged the selected mark only previews; the choice is one undo step.
   input.addEventListener('input', () => {
+    for (const swatch of el.colors.querySelectorAll('.swatch[data-color]')) swatch.setAttribute('aria-checked', 'false');
+    el.customColorSwatch.style.setProperty('--active-color', input.value);
+    el.customColorSwatch.dataset.contrast = swatchContrast(input.value);
+    el.activeColorHex.textContent = input.value.toUpperCase();
+    el.customColorSwatch.setAttribute('aria-checked', 'true');
+    el.customColorSwatch.classList.add('has-custom');
     if (textAnchor && !el.textEditor.hidden) {
       textAnchor.color = input.value;
       placeTextEditor();
@@ -334,7 +421,22 @@ function buildPalette() {
     setColor(input.value);
   });
   input.addEventListener('blur', revertColorPreview);
-  custom.append(input); el.colors.append(custom);
+  active.append(hexLabel, caret, input);
+  el.colors.append(active);
+
+  const divider = document.createElement('span');
+  divider.className = 'palette-divider';
+  divider.setAttribute('aria-hidden', 'true');
+  el.colors.append(divider);
+
+  for (const color of COLORS) {
+    const swatch = document.createElement('button');
+    swatch.type = 'button'; swatch.className = 'swatch'; swatch.dataset.color = color;
+    swatch.dataset.contrast = swatchContrast(color);
+    swatch.style.background = color; swatch.setAttribute('role', 'radio'); swatch.title = color;
+    swatch.addEventListener('click', () => setColor(color));
+    el.colors.append(swatch);
+  }
 }
 
 /** Changing an option also restyles the active text editor or selected mark. */
@@ -1091,6 +1193,9 @@ function bind() {
     updateOptions();
   });
   el.outlineColorInput.addEventListener('input', () => {
+    el.outlineColorSwatch.style.setProperty('--outline-pick', el.outlineColorInput.value);
+    el.outlineColorSwatch.classList.add('has-custom');
+    el.outlineAutoButton.hidden = false;
     if (textAnchor && !el.textEditor.hidden) {
       textAnchor.outlineColor = el.outlineColorInput.value;
       placeTextEditor();
@@ -1119,6 +1224,7 @@ function bind() {
     event.stopPropagation();
     setOutlineColor(null);
   });
+  el.outlineAutoButton.addEventListener('click', () => setOutlineColor(null));
   el.fillSwitch.addEventListener('change', () => { prefs.fill = el.fillSwitch.checked; savePrefs(); restyleSelection({ fill: prefs.fill }); });
 }
 
@@ -1127,15 +1233,27 @@ async function load() {
   try {
     const info = await invoke('editor_info');
     if (generation !== loadGeneration) return;
-    // The pixels of exactly this document; if another picture was opened meanwhile, that load wins.
-    const buffer = await invoke('editor_pixels', { document: info.id });
-    if (generation !== loadGeneration) return;
+    // Prefer the zero-copy WebView2 SharedBuffer posted by `editor_info`; fall back to IPC.
+    const sharedBuffer = await takeSharedEditorFrame(info.id);
+    if (generation !== loadGeneration) {
+      if (sharedBuffer) releaseSharedBuffer(sharedBuffer);
+      return;
+    }
+    const buffer = sharedBuffer ?? await invoke('editor_pixels', { document: info.id });
+    if (generation !== loadGeneration) {
+      if (sharedBuffer) releaseSharedBuffer(sharedBuffer);
+      return;
+    }
     const pixels = new Uint8ClampedArray(buffer);
-    if (pixels.length !== info.width * info.height * 4) throw new Error('The image data is incomplete');
+    if (pixels.length !== info.width * info.height * 4) {
+      if (sharedBuffer) releaseSharedBuffer(sharedBuffer);
+      throw new Error('The image data is incomplete');
+    }
     const image = new ImageData(pixels, info.width, info.height);
     doc.base = document.createElement('canvas');
     doc.base.width = info.width; doc.base.height = info.height;
     doc.base.getContext('2d').putImageData(image, 0, 0);
+    if (sharedBuffer) releaseSharedBuffer(sharedBuffer);
     // A text box still open belongs to the previous picture: close it without keeping its text.
     colorPreview = null;
     textAnchor = null; el.textEditor.hidden = true; cancelDraft(); setEmojiPicker(false);

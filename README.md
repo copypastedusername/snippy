@@ -11,11 +11,13 @@ A portable screenshot tool for Windows 10 and 11: one `snippy.exe`, no installer
 - Can take over **Win+Shift+S** and **Print Screen** from the built-in Snipping Tool
 - Saves PNG or JPEG, copies to the clipboard, keeps a list of recent snips
 - A short preview after each snip (3, 5 or 10 seconds, or off), or Windows notifications instead
-- An editor: pen, highlighter, arrows, lines, shapes, text, emoji, pixelate, crop
+- An editor: pen, highlighter, arrows, lines, shapes, text with live outline and custom outline
+  colour, emoji, pixelate, crop, `Alt`/`Ctrl` drag-move and arrow-key nudge
 - Text recognition with the OCR engine built into Windows; nothing is downloaded
 - Updates itself from signed releases of this repository
-- About 5 MB, one file
-- Dark theme, tray icon, optional snip sound, remembers where its window was (centred again when that screen is gone)
+- About 5.5 MB, one file
+- Dark theme, tray icon, built-in 48 kHz stereo snip sound presets, remembers where its window was
+  (centred again when that screen is gone)
 
 <p align="center">
   <img src="docs/screenshots/main.png" width="49%" alt="Snippy's main window with recent snips">
@@ -28,16 +30,35 @@ A portable screenshot tool for Windows 10 and 11: one `snippy.exe`, no installer
 
 ## Why Snippy
 
-- **Nothing leaves your PC.** Snips are saved where you choose and copied to the clipboard; there
-  is no upload, no account and no cloud link. Lightshot's upload button puts screenshots on its
-  public servers; Snippy has no server to send them to.
-- **Small and simple.** One portable exe of about 5 MB with the settings a screenshot tool needs,
-  not ShareX's hundreds of options and upload targets.
-- **Everything in the overlay.** Pick the mode, read text or a QR code, copy a colour or draw on the
-  selection without opening another window. Snipaste and the Windows Snipping Tool do parts of
-  this; Snippy does it in one place.
-- **Text recognition built in.** Snippy uses the OCR engine that comes with Windows, so nothing is
-  downloaded and it works offline.
+- **Private by design.** Snips stay on your PC and in your clipboard. No cloud upload button, no
+  account, no public gallery links, and no telemetry.
+- **Portable and fast.** One ~5.5 MB exe with zero installer and instant capture: a low-level
+  `Win+Shift+S` hook freezes the screen in milliseconds on both Windows 10 and 11, frames travel
+  through WebView2 `SharedBuffer` without IPC copies, and invisible staging prevents the black flash
+  after display sleep.
+- **Everything in one overlay.** Switch modes, draw annotations, read text (including dual-script
+  English + Cyrillic), decode QR codes with one-click **Open link**, copy colours, and snap to
+  edges or UI controls without opening another window.
+- **Editor built for quick fixes.** Vector marks stay editable until export, text shows its outline
+  live while typing with a custom outline colour, `Alt`/`Ctrl` drags any placed element without
+  switching tools, hotkeys work on any keyboard layout, and the high-contrast `#RRGGBB` pill plus
+  expanding oval swatch make the active colour unmistakable at a glance.
+
+| Feature | Snippy | Windows Snipping Tool | ShareX | Lightshot | Snipaste |
+|---|---|---|---|---|---|
+| Portable single file | **~5.5 MB exe** | Built-in UWP | Large installer / suite | Small installer | Zip / installer |
+| 100% local (no uploads / accounts) | **Yes** | Yes | Optional uploaders | Upload sends publicly | Yes |
+| Instant `Win+Shift+S` takeover (Win 10 & 11) | **Yes** | Native | Hotkey only | Hotkey only | Hotkey only |
+| Draw before saving (in overlay) | **Yes** | No | Yes | Yes | Yes |
+| Edge & UI control snapping (`Alt`) | **Yes** | No | Yes | No | Yes |
+| Offline OCR (dual-script safe) | **Yes** | Single-engine | Extra / online / OCR | No | No (Pro / OCR plug-in) |
+| Built-in QR decode + Open link | **Yes** | Limited (newer Win 11) | Separate tool | No | No |
+| Colour picker in overlay (`C`) | **Yes (HEX/RGB/HSL)** | No | Separate tool | No | Yes |
+| Live text outline + custom outline colour | **Yes** | Basic | Basic | No | Basic |
+| Move any placed mark with `Alt`/`Ctrl` | **Yes** | No | Select tool | Limited | Limited |
+| Non-Latin keyboard shortcut layout support | **Yes** | Partial | Manual | Partial | Partial |
+| Silent elevated mode for games / admin apps | **Yes** | No | Task option | No | Task option |
+| Signed portable self-updates | **Yes (minisign)** | Microsoft Store | Installer / winget | Manual | Manual |
 
 ## Download
 
@@ -126,7 +147,10 @@ notification.
 | Rectangle | `R` | | Find text | `O` |
 
 Shift keeps lines at 45° and shapes square; Outline adds a contrasting edge to arrows, lines,
-shapes and text. Tool settings are remembered.
+shapes and text (visible live while typing, with a custom outline colour picker next to the toggle
+and one-click **Auto** reset). Hold `Alt` or `Ctrl` in any drawing, text, emoji, or pixelate tool
+to drag any placed mark without switching tools, and use the arrow keys (`Shift` for 10 px) to
+nudge a selected mark. Shortcuts work on any keyboard layout, and tool settings are remembered.
 
 ![Find text marks every word Windows' OCR recognised](docs/screenshots/editor-text.png)
 
@@ -242,7 +266,10 @@ To keep build output on another drive, set `$env:CARGO_TARGET_DIR` before buildi
 | `src-tauri/src/recents.rs` | Caches the newest snips of the output folder. |
 | `src-tauri/src/clipboard.rs` | Copies images to the clipboard. |
 | `src-tauri/src/shortcuts.rs` | Registers the global hotkeys. |
+| `src-tauri/src/keyhook.rs` | Low-level `Win+Shift+S` hook and clean shutdown unhooking. |
 | `src-tauri/src/screenclip.rs` | Win+Shift+S / Print Screen integration and Windows' current settings. |
+| `src-tauri/src/scan.rs` | QR code decoder (`rqrr` + `rxing` fallback) and URL validation. |
+| `src-tauri/src/hidden_window.rs` | Hidden owner window for `OpenClipboard` and `WM_COPYDATA` hand-off. |
 | `src-tauri/src/notify.rs` | Windows notifications and the `snippy://` links they open. |
 | `src-tauri/src/updater.rs` | Update check, signature and version checks, in-place exe swap. |
 | `src-tauri/src/sound.rs` | Optional snip sound. |
@@ -283,6 +310,11 @@ every file from `icon.png` and replaces them with scaled-down copies (it also wr
   that is reopened read-only, checked and kept locked against changes until Task Scheduler has
   read it.
 - Updates are verified as described above before anything is replaced.
+
+## Support
+
+Snippy is free and open source. If it saves you time, you can
+[Buy me a coffee on Ko-fi](https://ko-fi.com/copypastedusername).
 
 ## Fonts
 

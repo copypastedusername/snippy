@@ -25,10 +25,10 @@
           <h1 id="captureTitle" class="wordmark" data-tauri-drag-region>Snippy</h1>
           <span class="spacer" data-tauri-drag-region></span>
           <button id="openFolderButton" class="btn subtle icon" type="button" title="Open captures folder" aria-label="Open captures folder">
-            <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#folder"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="icons.svg#folder"></use></svg>
           </button>
           <button id="settingsButton" class="btn subtle icon" type="button" title="Settings" aria-label="Settings">
-            <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#settings"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="icons.svg#settings"></use></svg>
           </button>
         </header>
 
@@ -86,7 +86,7 @@
       <section id="settingsView" class="view settings-view" aria-labelledby="settingsTitle" hidden>
         <header class="header title-bar settings-header" data-tauri-drag-region>
           <button id="backButton" class="btn subtle icon" type="button" title="Back to capture" aria-label="Back to capture">
-            <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#back"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="icons.svg#back"></use></svg>
           </button>
           <h1 id="settingsTitle" class="view-title" data-tauri-drag-region>Settings</h1>
         </header>
@@ -98,7 +98,6 @@
                 <label for="autostartSwitch">Start with Windows</label>
                 <input id="autostartSwitch" class="switch" type="checkbox">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <div class="setting-copy">
                   <label for="adminSwitch">Run as administrator</label>
@@ -107,17 +106,14 @@
                 </div>
                 <input id="adminSwitch" class="switch" type="checkbox">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="closeTraySwitch">Close button minimizes to tray</label>
                 <input id="closeTraySwitch" class="switch" type="checkbox">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="startMinimizedSwitch">Start minimized</label>
                 <input id="startMinimizedSwitch" class="switch" type="checkbox">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="previewSelect">Show preview after capture</label>
                 <select id="previewSelect" class="field compact-field">
@@ -127,7 +123,6 @@
                   <option value="10">For 10 s</option>
                 </select>
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <div class="setting-copy">
                   <label for="windowsNotificationsSwitch">Use Windows notifications</label>
@@ -151,7 +146,6 @@
                   <button id="checkUpdatesButton" class="btn" type="button">Check now</button>
                 </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="updatesSwitch">Check for updates automatically</label>
                 <input id="updatesSwitch" class="switch" type="checkbox">
@@ -171,7 +165,6 @@
                   <option value="fullscreen">Full screen</option>
                 </select>
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="settingsDelay">Delay</label>
                 <select id="settingsDelay" class="field compact-field">
@@ -183,12 +176,10 @@
                   <option value="10">10 s</option>
                 </select>
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="cursorSwitch">Include mouse cursor</label>
                 <input id="cursorSwitch" class="switch" type="checkbox">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="soundSelect">Sound when snipping</label>
                 <div class="row-controls">
@@ -204,7 +195,6 @@
                   </select>
                 </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <div class="setting-copy">
                   <label for="magnifierSwitch">Pixel zoom while snipping</label>
@@ -224,11 +214,10 @@
                   <input id="outputFolder" class="field path-field" type="text" readonly>
                   <button id="browseFolderButton" class="btn" type="button">Browse…</button>
                   <button id="openSettingsFolderButton" class="btn icon" type="button" title="Open folder" aria-label="Open folder">
-                    <svg class="icon" width="20" height="20" aria-hidden="true"><use href="icons.svg#folder"></use></svg>
+                    <svg class="icon" width="16" height="16" aria-hidden="true"><use href="icons.svg#folder"></use></svg>
                   </button>
                 </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="formatSelect">Format</label>
                 <select id="formatSelect" class="field compact-field">
@@ -236,7 +225,6 @@
                   <option value="jpeg">JPEG</option>
                 </select>
               </div>
-              <div class="divider quality-divider"></div>
               <div id="qualityRow" class="setting-row">
                 <label for="qualityRange">JPEG quality</label>
                 <div class="range-control">
@@ -244,7 +232,6 @@
                   <output id="qualityValue" for="qualityRange">90</output>
                 </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row pattern-row">
                 <div class="setting-copy">
                   <label for="filenamePattern">File name pattern</label>
@@ -253,12 +240,10 @@
                 </div>
                 <input id="filenamePattern" class="field pattern-field" type="text" spellcheck="false">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="autoSaveSwitch">Save to disk automatically</label>
                 <input id="autoSaveSwitch" class="switch" type="checkbox">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <label for="clipboardSwitch">Copy to clipboard</label>
                 <input id="clipboardSwitch" class="switch" type="checkbox">
@@ -271,7 +256,7 @@
             <div class="card">
               <div class="setting-row">
                 <div class="setting-copy">
-                  <label for="screenclipSwitch"><kbd class="kbd inline">Win+Shift+S</kbd></label>
+                  <label for="screenclipSwitch">Win+Shift+S</label>
                   <span id="screenclipNote" class="description">Snip with the Windows screenshot shortcut.</span>
                 </div>
                 <input id="screenclipSwitch" class="switch" type="checkbox">
@@ -290,16 +275,16 @@
                 </div>
                 <input id="windowsHotkeySwitch" class="switch" type="checkbox">
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <div class="setting-copy">
-                  <label for="printScreenSwitch"><kbd class="kbd inline">Print Screen</kbd></label>
+                  <label for="printScreenSwitch">Print Screen</label>
                   <span id="printScreenNote" class="description">Snip with the Print Screen key.</span>
                 </div>
-                <button id="keyboardSettingsButton" class="btn" type="button" hidden>Keyboard settings</button>
-                <input id="printScreenSwitch" class="switch" type="checkbox">
+                <div class="row-controls">
+                  <button id="keyboardSettingsButton" class="btn" type="button" hidden>Keyboard settings</button>
+                  <input id="printScreenSwitch" class="switch" type="checkbox">
+                </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row">
                 <div class="setting-copy">
                   <label for="windowsOnlySwitch">Use only these keys</label>
@@ -324,7 +309,7 @@
           <section class="settings-group" aria-labelledby="hotkeysTitle">
             <div class="group-heading">
               <h2 id="hotkeysTitle" class="group-title">Hotkeys</h2>
-              <button id="restoreDefaultsButton" class="btn" type="button">Restore defaults</button>
+              <button id="restoreDefaultsButton" class="btn subtle link-button" type="button">Restore defaults</button>
             </div>
             <div id="hotkeysCard" class="card">
               <div class="setting-row hotkey-row">
@@ -334,7 +319,6 @@
                   <span class="hotkey-error" aria-live="polite"></span>
                 </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row hotkey-row">
                 <label for="hotkeyFreeform">Free-form</label>
                 <div class="hotkey-control">
@@ -342,7 +326,6 @@
                   <span class="hotkey-error" aria-live="polite"></span>
                 </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row hotkey-row">
                 <label for="hotkeyWindow">Window</label>
                 <div class="hotkey-control">
@@ -350,13 +333,28 @@
                   <span class="hotkey-error" aria-live="polite"></span>
                 </div>
               </div>
-              <div class="divider"></div>
               <div class="setting-row hotkey-row">
                 <label for="hotkeyFullscreen">Full screen</label>
                 <div class="hotkey-control">
                   <input id="hotkeyFullscreen" class="field hotkey-input" type="text" readonly data-hotkey="fullscreen" placeholder="Not bound">
                   <span class="hotkey-error" aria-live="polite"></span>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-group" aria-labelledby="supportTitle">
+            <h2 id="supportTitle" class="group-title">Support</h2>
+            <div class="card">
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <span>Support Snippy</span>
+                  <span class="description">Snippy is free and open source. If it saves you time, you can support development on Ko-fi.</span>
+                </div>
+                <button id="supportCoffeeButton" class="btn" type="button">
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="icons.svg#coffee"></use></svg>
+                  <span>Buy me a coffee</span>
+                </button>
               </div>
             </div>
           </section>

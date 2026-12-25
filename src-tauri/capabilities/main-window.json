@@ -38,6 +38,7 @@
     "allow-windows-shortcut-status",
     "allow-open-keyboard-settings",
     "allow-main-ready",
-    "allow-open-editor"
+    "allow-open-editor",
+    "allow-open-support-url"
   ]
 }

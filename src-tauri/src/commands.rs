@@ -287,6 +287,8 @@ pub async fn preview_sound(sound: String) -> Result<(), String> {
     .await
 }
 
+const SUPPORT_URL: &str = "https://ko-fi.com/copypastedusername";
+
 /// Opens Settings > Default apps on Snippy's page, where it can be made the Win+Shift+S handler.
 #[tauri::command]
 pub async fn open_default_apps() -> Result<(), String> {
@@ -294,6 +296,12 @@ pub async fn open_default_apps() -> Result<(), String> {
         storage::open(Path::new(screenclip::DEFAULT_APPS_PAGE))
     })
     .await
+}
+
+/// Opens the project's Ko-fi support page in the user's default browser.
+#[tauri::command]
+pub async fn open_support_url() -> Result<(), String> {
+    blocking("Support page", || storage::open(Path::new(SUPPORT_URL))).await
 }
 
 #[tauri::command]
@@ -678,7 +686,10 @@ pub async fn open_editor(app: tauri::AppHandle, path: Option<String>) -> Result<
 
 #[tauri::command]
 pub fn editor_info(app: tauri::AppHandle) -> Result<crate::editor::EditorInfo, String> {
-    crate::editor::info(&app)
+    let info = crate::editor::info(&app)?;
+    // Push pixels into WebView2 SharedBuffer right away so editor.js skips the HTTP IPC copy.
+    let _ = crate::editor::push_frame(&app, info.id);
+    Ok(info)
 }
 
 #[tauri::command]

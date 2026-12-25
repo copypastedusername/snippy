@@ -322,16 +322,6 @@ body {
   gap: 8px;
 }
 
-/* Later as a plain button next to the accent one, as in the chosen layout. */
-.flyout-card.is-update #update-later {
-  background: var(--fill-control);
-  border: 1px solid var(--stroke-control);
-}
-
-.flyout-card.is-update #update-later:hover:not(:disabled) {
-  background: var(--fill-control-hover);
-}
-
 .flyout-card.is-error .preview {
   background: var(--danger-subtle);
   border-color: transparent;

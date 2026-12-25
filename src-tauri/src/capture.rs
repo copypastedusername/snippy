@@ -171,6 +171,9 @@ fn run_capture(
         monitors,
     });
     drop(session);
+    // Stream the frame directly into WebView2 SharedBuffer before emitting `overlay-refresh`
+    // (if unsupported by an older runtime, overlay.js falls back to `overlay_pixels` IPC).
+    let _ = overlay::push_overlay_frame(app, id);
     overlay::finish_prepare_overlay(app, staged)?;
 
     // The page reports a painted frame with `overlay_ready`. If it has not by now, revealing the

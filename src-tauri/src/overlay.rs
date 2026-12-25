@@ -648,6 +648,97 @@ pub fn hide_overlay(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes `pixels` straight into a read-only WebView2 `ICoreWebView2SharedBuffer` and posts it to
+/// `window`'s script context with `metadata_json`, avoiding Tauri's HTTP IPC copies. Must be
+/// called on the UI thread (returns `false` when the WebView2 runtime lacks SharedBuffer support).
+pub(crate) fn post_shared_buffer_on_main(
+    window: &tauri::WebviewWindow,
+    pixels: &[u8],
+    metadata_json: &str,
+) -> bool {
+    if pixels.is_empty() {
+        return false;
+    }
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Environment12, ICoreWebView2_17, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+    };
+    use windows_core::{Interface, PCWSTR};
+
+    let posted = Arc::new(AtomicBool::new(false));
+    let posted_flag = Arc::clone(&posted);
+    let ptr = pixels.as_ptr() as usize;
+    let len = pixels.len();
+    let metadata: Vec<u16> = metadata_json.encode_utf16().chain(Some(0)).collect();
+
+    let call = window.with_webview(move |webview| {
+        // SAFETY: `with_webview` runs synchronously on the UI thread while `pixels` is borrowed
+        // on this same stack frame; we close our host handle immediately after posting, and JS
+        // keeps its own independent mapping until `chrome.webview.releaseBuffer`.
+        unsafe {
+            let Ok(env12) = webview.environment().cast::<ICoreWebView2Environment12>() else {
+                return;
+            };
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(wv17) = core.cast::<ICoreWebView2_17>() else {
+                return;
+            };
+            let Ok(shared) = env12.CreateSharedBuffer(len as u64) else {
+                return;
+            };
+            let mut dest: *mut u8 = std::ptr::null_mut();
+            if shared.Buffer(&mut dest).is_ok() && !dest.is_null() {
+                std::ptr::copy_nonoverlapping(ptr as *const u8, dest, len);
+                if wv17
+                    .PostSharedBufferToScript(
+                        &shared,
+                        COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+                        PCWSTR(metadata.as_ptr()),
+                    )
+                    .is_ok()
+                {
+                    posted_flag.store(true, Ordering::Release);
+                }
+            }
+            let _ = shared.Close();
+        }
+    });
+    call.is_ok() && posted.load(Ordering::Acquire)
+}
+
+/// Pushes the active capture frame straight from `AppState::session` into the overlay's WebView2
+/// shared memory without cloning it. Returns `false` if unavailable (JS falls back to IPC).
+pub fn push_overlay_frame(app: &tauri::AppHandle, session_id: u64) -> bool {
+    let handle = app.clone();
+    run_on_main_sync(
+        app,
+        Duration::from_secs(2),
+        "pushing overlay shared buffer",
+        move || {
+            let Some(overlay) = handle.get_webview_window(OVERLAY) else {
+                return false;
+            };
+            let state = handle.state::<crate::AppState>();
+            let Ok(guard) = state.session.lock() else {
+                return false;
+            };
+            let Some(session) = guard.as_ref().filter(|session| session.id == session_id) else {
+                return false;
+            };
+            let width = session.frame.rgba.width();
+            let height = session.frame.rgba.height();
+            let metadata = format!(
+                r#"{{"kind":"overlay","session":{session_id},"width":{width},"height":{height}}}"#
+            );
+            post_shared_buffer_on_main(&overlay, session.frame.rgba.as_raw(), &metadata)
+        },
+    )
+    .unwrap_or(false)
+}
+
 pub fn show_flyout(app: &tauri::AppHandle) -> Result<(), String> {
     place_flyout(app, FLYOUT_SIZE)
 }

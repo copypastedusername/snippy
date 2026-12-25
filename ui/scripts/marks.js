@@ -38,6 +38,15 @@ function haloFor(color) {
   return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? 'rgba(0,0,0,0.85)' : 'rgba(255,255,255,0.95)';
 }
 
+/** Returns 'dark' for light swatch/pill fills (needs #111 ink) and 'light' for darker fills (#fff ink). */
+function swatchContrast(color) {
+  let hex = String(color || '').replace('#', '').trim();
+  if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
+  if (!/^[0-9a-fA-F]{6}$/.test(hex)) return 'light';
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 135 ? 'dark' : 'light';
+}
+
 function strokePath(target, mark, build) {
   target.lineCap = 'round';
   target.lineJoin = 'round';

@@ -89,6 +89,7 @@ const OverlayDraw = (() => {
       const element = button('colour-dot', colour, '', () => selectColour(colour));
       element.style.background = colour;
       element.dataset.colour = colour;
+      element.dataset.contrast = swatchContrast(colour);
       bar.append(element);
     }
     bar.append(button('tool-button draw-undo', 'Undo (Ctrl+Z)', '<span class="tool-label">undo</span>', undo));
