@@ -97,6 +97,8 @@ body {
 .stage[data-tool="select"] #canvas { cursor: default; }
 .stage[data-tool="text"] #canvas { cursor: text; }
 .stage:not([data-tool="select"]):not([data-tool="text"]) #canvas { cursor: crosshair; }
+.stage[data-move-cursor="grab"] #canvas { cursor: grab; }
+.stage[data-move-cursor="grabbing"] #canvas { cursor: grabbing; }
 
 /* Recognised words sit over the image as real, transparent text: the native selection and
    Ctrl+C then work exactly like in any document. */

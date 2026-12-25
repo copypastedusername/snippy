@@ -395,15 +395,15 @@ fn hide_overlay_on_main(window: &tauri::WebviewWindow, generation: u64) -> bool 
     was_visible
 }
 
-/// Sizes the overlay over the virtual screen in an invisible (`alpha = 0`, click-through) state
-/// with WebView2 marked visible, then asks its page to load and composite the new frame. Because
-/// WebView2 is active while invisible, cold GPU/compositor wake-ups after long AFK complete before
-/// `overlay_ready` reveals a single pixel — eliminating the black flash.
-pub fn prepare_overlay(
+/// Begins staging the overlay over the virtual screen in an invisible (`alpha = 0`, click-through)
+/// state with WebView2 marked visible, returning a receiver that resolves once the UI thread has
+/// placed and woken it. Callers can run `winlist` enumeration in parallel and then pass the
+/// receiver to `finish_prepare_overlay`.
+pub fn begin_stage_overlay(
     app: &tauri::AppHandle,
     origin: (i32, i32),
     size: (u32, u32),
-) -> Result<(), String> {
+) -> Result<mpsc::Receiver<Result<(), String>>, String> {
     OVERLAY_PREWARM_DONE.store(true, Ordering::Release);
     OVERLAY_REVEALED.store(false, Ordering::Release);
     let generation = OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
@@ -418,14 +418,9 @@ pub fn prepare_overlay(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(target);
 
-    // Stage the window at alpha 0, place it over the full virtual screen, and wake WebView2 on the
-    // UI thread before emitting `overlay-refresh`.
+    let (tx, rx) = mpsc::channel();
     let placed_window = overlay.clone();
-    run_on_main_sync(
-        app,
-        Duration::from_secs(3),
-        "overlay placement",
-        move || -> Result<(), String> {
+    let stage = move || -> Result<(), String> {
         if OVERLAY_GENERATION.load(Ordering::Acquire) != generation {
             return Ok(());
         }
@@ -455,7 +450,26 @@ pub fn prepare_overlay(
             sync_overlay_webview(&placed_window, width, height, generation);
         }
         Ok(())
-    })??;
+    };
+    if is_main_thread() {
+        let _ = tx.send(stage());
+    } else {
+        app.run_on_main_thread(move || {
+            let _ = tx.send(stage());
+        })
+        .map_err(|error| format!("Failed to schedule overlay placement: {error}"))?;
+    }
+    Ok(rx)
+}
+
+/// Waits for `begin_stage_overlay` to finish placing/waking the overlay and emits `overlay-refresh`.
+pub fn finish_prepare_overlay(
+    app: &tauri::AppHandle,
+    staged: mpsc::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    staged
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "Timed out positioning the overlay".to_owned())??;
     app.emit("overlay-refresh", ())
         .map_err(|error| format!("Failed to refresh overlay: {error}"))
 }

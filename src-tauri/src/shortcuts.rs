@@ -92,12 +92,12 @@ pub fn register(app: &tauri::AppHandle) {
         .ok()
         .is_some_and(|shortcut| mode_bound.contains(&shortcut));
 
-    // Windows 10 starts its own clipping for Win+Shift+S whatever app the links open, so only a
-    // keyboard hook takes it there (see keyhook.rs). Elsewhere, registering a Windows key helps
-    // where Windows leaves it free; success does not prove the key reaches Snippy.
-    let hook_win_shift_s = !win_shift_s_bound
-        && behavior.handle_screenclip
-        && keyhook::needed(crate::screenclip::windows_build());
+    // Explorer holds Win+Shift+S on both Windows 10 and Windows 11. Taking it with `keyhook`
+    // (which prefers an ordinary hotkey if Explorer ever leaves it free, otherwise a low-level
+    // hook) freezes the screen in <5 ms instead of waiting 300–700 ms for Windows 11's
+    // `ms-screenclip:` protocol to spawn a helper process. The protocol link stays registered as
+    // a fallback when Snippy is closed or an elevated window has focus while Snippy is unelevated.
+    let hook_win_shift_s = !win_shift_s_bound && behavior.handle_screenclip;
     if let Err(error) = keyhook::set_active(app, hook_win_shift_s) {
         log::warn!("{error}");
         failures.push(format!("Win+Shift+S ({error})"));
@@ -107,7 +107,7 @@ pub fn register(app: &tauri::AppHandle) {
     } else if hook_win_shift_s {
         keyhook::is_active()
     } else {
-        behavior.handle_screenclip && claim(app, WIN_SHIFT_S)
+        false
     };
     let owns_print_screen = if print_screen_bound {
         true

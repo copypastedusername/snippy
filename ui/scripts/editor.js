@@ -16,6 +16,19 @@ const EMOJI = [
   '😀', '😂', '😍', '🤔', '😮', '😢', '😡', '🥳',
   '❤️', '💔', '👉', '👈', '👆', '👇', '🚀', '🎉',
 ];
+// Matches real emoji graphemes (pictographs, flag pairs, keycaps) and rejects plain letters/digits.
+const EMOJI_PATTERN = /\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|^[#*0-9]\uFE0F?\u20E3$/u;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+function lastEmoji(text) {
+  if (typeof text !== 'string' || !text) return null;
+  const graphemes = [...GRAPHEME_SEGMENTER.segment(text)];
+  for (let i = graphemes.length - 1; i >= 0; i -= 1) {
+    const segment = graphemes[i].segment.trim();
+    if (segment && EMOJI_PATTERN.test(segment)) return segment;
+  }
+  return null;
+}
 const TOOLS = ['select', 'pen', 'highlighter', 'arrow', 'line', 'rect', 'ellipse', 'text', 'emoji', 'blur', 'crop'];
 // Physical key codes so shortcuts work on Russian and every other non-Latin keyboard layout.
 const TOOL_CODES = {
@@ -48,6 +61,8 @@ const prefs = Object.assign({
   tool: 'arrow', color: COLORS[0], width: 4, outline: true, outlineColor: null, fill: false, textSize: 28, emojiSize: 64,
   emoji: '👍', ocrLanguage: '',
 }, readPrefs());
+// Self-heal any non-emoji character previously saved into localStorage.
+prefs.emoji = lastEmoji(prefs.emoji) ?? EMOJI[0];
 
 const doc = { id: null, base: null, width: 0, height: 0, name: '', marks: [], crop: null };
 const view = { zoom: 1, fit: true };
@@ -92,106 +107,9 @@ function normalizeRect(x1, y1, x2, y2) {
   return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
 }
 
-/** Bounding box of a mark in image coordinates, used for selection and moving. */
-function bounds(mark) {
-  switch (mark.type) {
-    case 'pen': case 'highlighter': {
-      // A loop, not Math.min(...points): a very long stroke would exceed the argument limit.
-      let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-      for (const [x, y] of mark.points) {
-        if (x < minX) minX = x; if (x > maxX) maxX = x;
-        if (y < minY) minY = y; if (y > maxY) maxY = y;
-      }
-      const pad = mark.width / 2;
-      return { x: minX - pad, y: minY - pad, w: maxX - minX + 2 * pad, h: maxY - minY + 2 * pad };
-    }
-    case 'arrow': case 'line': {
-      const pad = mark.width * 2;
-      const r = normalizeRect(mark.x1, mark.y1, mark.x2, mark.y2);
-      return { x: r.x - pad, y: r.y - pad, w: r.w + 2 * pad, h: r.h + 2 * pad };
-    }
-    case 'text': {
-      ctx.save(); ctx.font = textFont(mark.size);
-      const lines = mark.text.split('\n');
-      const w = Math.max(...lines.map((line) => ctx.measureText(line).width));
-      ctx.restore();
-      return { x: mark.x, y: mark.y, w, h: lines.length * mark.size * 1.2 };
-    }
-    case 'emoji': return { x: mark.x - mark.size / 2, y: mark.y - mark.size / 2, w: mark.size, h: mark.size };
-    default: return { x: mark.x, y: mark.y, w: mark.w, h: mark.h };
-  }
-}
-
-/** Distance from `p` to the segment a–b. */
-function segmentDistance(p, ax, ay, bx, by) {
-  const dx = bx - ax; const dy = by - ay;
-  const length = dx * dx + dy * dy;
-  const t = length ? Math.max(0, Math.min(1, ((p.x - ax) * dx + (p.y - ay) * dy) / length)) : 0;
-  return Math.hypot(p.x - (ax + t * dx), p.y - (ay + t * dy));
-}
-
-/** Whether `point` touches what the mark actually draws (not just its bounding box). */
-function touches(mark, point, slack) {
-  const reach = (mark.width ?? 0) / 2 + slack;
-  switch (mark.type) {
-    case 'pen': case 'highlighter': {
-      if (mark.points.length === 1) return Math.hypot(point.x - mark.points[0][0], point.y - mark.points[0][1]) <= reach;
-      for (let i = 1; i < mark.points.length; i += 1) {
-        const [ax, ay] = mark.points[i - 1]; const [bx, by] = mark.points[i];
-        if (segmentDistance(point, ax, ay, bx, by) <= reach) return true;
-      }
-      return false;
-    }
-    case 'line': return segmentDistance(point, mark.x1, mark.y1, mark.x2, mark.y2) <= reach;
-    case 'arrow': {
-      const head = arrowHead(mark);
-      return segmentDistance(point, mark.x1, mark.y1, mark.x2, mark.y2) <= reach
-        || segmentDistance(point, ...head[0], ...head[1]) <= reach
-        || segmentDistance(point, ...head[2], ...head[1]) <= reach;
-    }
-    case 'rect': {
-      const inside = point.x >= mark.x - reach && point.x <= mark.x + mark.w + reach && point.y >= mark.y - reach && point.y <= mark.y + mark.h + reach;
-      if (!inside) return false;
-      if (mark.fill) return true;
-      const deep = point.x > mark.x + reach && point.x < mark.x + mark.w - reach && point.y > mark.y + reach && point.y < mark.y + mark.h - reach;
-      return !deep;
-    }
-    case 'ellipse': {
-      const rx = mark.w / 2; const ry = mark.h / 2;
-      if (rx <= 0 || ry <= 0) return false;
-      const dx = point.x - (mark.x + rx);
-      const dy = point.y - (mark.y + ry);
-      const outer = (dx / (rx + reach)) ** 2 + (dy / (ry + reach)) ** 2;
-      if (outer > 1) return false;
-      if (mark.fill) return true;
-      const innerX = rx - reach;
-      const innerY = ry - reach;
-      if (innerX <= 0 || innerY <= 0) return true;
-      return (dx / innerX) ** 2 + (dy / innerY) ** 2 >= 1;
-    }
-    default: {
-      // Text, emoji and pixelated areas are solid: anywhere in their box counts.
-      const b = bounds(mark);
-      return point.x >= b.x - slack && point.x <= b.x + b.w + slack && point.y >= b.y - slack && point.y <= b.y + b.h + slack;
-    }
-  }
-}
-
-function hit(point) {
-  const slack = 6 / view.zoom;
-  for (let index = doc.marks.length - 1; index >= 0; index -= 1) {
-    if (touches(doc.marks[index], point, slack)) return index;
-  }
-  return null;
-}
-
-function moveMark(mark, dx, dy) {
-  const moved = structuredClone(mark);
-  if (moved.points) moved.points = moved.points.map(([x, y]) => [x + dx, y + dy]);
-  if ('x1' in moved) { moved.x1 += dx; moved.y1 += dy; moved.x2 += dx; moved.y2 += dy; }
-  if ('x' in moved) { moved.x += dx; moved.y += dy; }
-  return moved;
-}
+/** Bounding box, hit testing, and moving delegate to shared helpers in marks.js. */
+const bounds = (mark) => markBounds(ctx, mark);
+const hit = (point) => hitMark(ctx, doc.marks, point, 6 / view.zoom);
 
 // ---------- drawing ----------
 
@@ -481,13 +399,29 @@ function buildEmojiPicker() {
   el.emojiPicker.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !event.isComposing) { event.stopPropagation(); setEmojiPicker(false); el.emojiButton.focus(); }
   });
-  // Win + . inserts any system emoji into this field; the last grapheme becomes the stamp. Text
-  // still being composed by an input method is not taken yet.
+  // Win + . inserts system emoji through TSF composition (`isComposing: true` on `input`, then
+  // `compositionend` without a trailing `input`). Accept only actual emoji graphemes so stray
+  // letters or digits can never become the stamp.
+  const applyEmojiInput = () => {
+    const found = lastEmoji(el.emojiInput.value);
+    if (found) {
+      chooseEmoji(found);
+    } else if (el.emojiInput.value) {
+      el.emojiInput.value = '';
+    }
+  };
   el.emojiInput.addEventListener('input', (event) => {
     if (event.isComposing) return;
-    const graphemes = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(el.emojiInput.value)];
-    const last = graphemes.at(-1)?.segment.trim();
-    if (last) chooseEmoji(last);
+    applyEmojiInput();
+  });
+  el.emojiInput.addEventListener('compositionend', () => {
+    queueMicrotask(applyEmojiInput);
+  });
+  el.emojiInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      applyEmojiInput();
+    }
   });
   document.addEventListener('pointerdown', (event) => {
     if (!el.emojiPicker.hidden && !el.emojiPicker.contains(event.target) && !el.emojiButton.contains(event.target)) setEmojiPicker(false);
@@ -497,14 +431,21 @@ function buildEmojiPicker() {
 function setEmojiPicker(open) {
   el.emojiPicker.hidden = !open;
   el.emojiButton.setAttribute('aria-expanded', String(open));
-  if (open) el.emojiGrid.querySelector('button')?.focus();
+  if (open) {
+    el.emojiInput.value = '';
+    el.emojiGrid.querySelector('button')?.focus();
+  } else {
+    el.emojiInput.value = '';
+  }
 }
 
 function chooseEmoji(char) {
-  prefs.emoji = char; savePrefs();
+  const valid = lastEmoji(char);
+  if (!valid) return;
+  prefs.emoji = valid; savePrefs();
   setEmojiPicker(false); el.emojiInput.value = '';
   // A selected stamp changes in place; otherwise the next click stamps the new emoji.
-  if (selectedMark()?.type === 'emoji') { restyleSelection({ char }); return; }
+  if (selectedMark()?.type === 'emoji') { restyleSelection({ char: valid }); return; }
   updateOptions();
   setTool('emoji');
 }
@@ -524,12 +465,46 @@ function newMark(tool, p) {
 }
 
 let activePointer = null; // the one pointer a gesture follows; others are ignored meanwhile
+let lastPointer = null; // last pointer position in image coords over the canvas
+let quickMoveModifier = false; // Alt or Ctrl held: drag any existing mark without switching tools
+
+function updateMoveCursor() {
+  if (draft?.kind === 'move') {
+    el.stage.dataset.moveCursor = 'grabbing';
+    return;
+  }
+  const canGrab = Boolean(doc.base) && !ocr.active && prefs.tool !== 'crop'
+    && (quickMoveModifier || prefs.tool === 'select');
+  if (canGrab && lastPointer && hit(lastPointer) !== null) {
+    el.stage.dataset.moveCursor = 'grab';
+  } else {
+    delete el.stage.dataset.moveCursor;
+  }
+}
 
 el.canvas.addEventListener('pointerdown', (event) => {
   if (event.button !== 0 || !doc.base || ocr.active) return;
   if (activePointer !== null && activePointer !== event.pointerId) return;
   const p = toImage(event);
+  lastPointer = p;
+  quickMoveModifier = event.altKey || event.ctrlKey;
   const tool = prefs.tool;
+  // Hold Alt or Ctrl in any drawing/text/emoji/blur tool to grab and move any placed mark.
+  if (quickMoveModifier && tool !== 'crop') {
+    commitTextEditor();
+    const index = hit(p);
+    event.preventDefault();
+    if (index !== null) {
+      revertColorPreview();
+      selection = index;
+      el.canvas.setPointerCapture(event.pointerId);
+      activePointer = event.pointerId;
+      draft = { kind: 'move', start: p, original: doc.marks[index], moved: false, quickMove: tool !== 'select' };
+      updateMoveCursor();
+      render();
+    }
+    return;
+  }
   if (tool === 'text') {
     const existingIndex = hit(p);
     if (existingIndex !== null && doc.marks[existingIndex].type === 'text') {
@@ -553,11 +528,11 @@ el.canvas.addEventListener('pointerdown', (event) => {
     if (selection !== null) {
       el.canvas.setPointerCapture(event.pointerId);
       activePointer = event.pointerId;
-      draft = { kind: 'move', start: p, original: doc.marks[selection], moved: false };
+      draft = { kind: 'move', start: p, original: doc.marks[selection], moved: false, quickMove: false };
     } else {
       draft = null;
     }
-    updateOptions(); render(); return;
+    updateOptions(); updateMoveCursor(); render(); return;
   }
   el.canvas.setPointerCapture(event.pointerId);
   activePointer = event.pointerId;
@@ -566,9 +541,20 @@ el.canvas.addEventListener('pointerdown', (event) => {
 });
 
 el.canvas.addEventListener('pointermove', (event) => {
-  if (!draft || event.pointerId !== activePointer) return;
+  if (!doc.base) return;
+  lastPointer = toImage(event);
+  quickMoveModifier = event.altKey || event.ctrlKey;
+  if (!draft || event.pointerId !== activePointer) {
+    updateMoveCursor();
+    return;
+  }
   updateDraft(event);
   render();
+});
+
+el.canvas.addEventListener('pointerleave', () => {
+  lastPointer = null;
+  if (!draft) updateMoveCursor();
 });
 
 /** Moves the gesture in progress to the pointer's position. */
@@ -616,22 +602,30 @@ function finishPointer(event) {
   activePointer = null;
   if (!draft) return;
   updateDraft(event); // the release point counts, not only the last move
-  if (draft.kind === 'move') { if (draft.moved) commit(); }
-  else if (draft.kind === 'draw') {
-    const mark = draft.mark;
+  const finished = draft;
+  draft = null;
+  if (finished.kind === 'move') {
+    if (finished.moved) commit();
+    if (finished.quickMove) selection = null;
+  } else if (finished.kind === 'draw') {
+    const mark = finished.mark;
     if (!tooSmall(mark)) { doc.marks.push(mark); commit(); }
   }
-  draft = null;
+  updateMoveCursor();
   render();
 }
 
 /** Drops the gesture in progress: a move puts the mark back; nothing reaches the history. */
 function cancelDraft() {
-  if (draft?.kind === 'move' && selection !== null && doc.marks[selection]) doc.marks[selection] = draft.original;
+  if (draft?.kind === 'move' && selection !== null && doc.marks[selection]) {
+    doc.marks[selection] = draft.original;
+    if (draft.quickMove) selection = null;
+  }
   if (draft?.kind === 'crop') cropDraft = null;
   if (activePointer !== null && el.canvas.hasPointerCapture(activePointer)) el.canvas.releasePointerCapture(activePointer);
   activePointer = null;
   draft = null;
+  updateMoveCursor();
 }
 el.canvas.addEventListener('pointerup', finishPointer);
 el.canvas.addEventListener('pointercancel', (event) => {
@@ -997,9 +991,23 @@ document.addEventListener('contextmenu', (event) => {
 }, true);
 
 const TYPING_INPUTS = new Set(['text', 'search', 'email', 'url', 'number', 'password']);
+document.addEventListener('keyup', (event) => {
+  quickMoveModifier = event.altKey || event.ctrlKey;
+  if (event.key === 'Alt' && !(event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement)) {
+    event.preventDefault();
+  }
+  updateMoveCursor();
+});
+window.addEventListener('blur', () => {
+  quickMoveModifier = false;
+  updateMoveCursor();
+});
 document.addEventListener('keydown', (event) => {
   const target = event.target;
+  quickMoveModifier = event.altKey || event.ctrlKey;
+  updateMoveCursor();
   if ((target instanceof HTMLInputElement && TYPING_INPUTS.has(target.type)) || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement || event.isComposing) return;
+  if (event.key === 'Alt') { event.preventDefault(); return; }
   const code = event.code;
   const key = event.key.toLowerCase();
   const ctrlOnly = event.ctrlKey && !event.altKey && !event.metaKey;
@@ -1016,6 +1024,15 @@ document.addEventListener('keydown', (event) => {
   if (ctrlOnly && (code === 'Digit0' || code === 'Numpad0' || key === '0')) { event.preventDefault(); fit(); return; }
   if (event.ctrlKey || event.altKey || event.metaKey) return;
   if ((key === 'delete' || key === 'backspace') && selection !== null) { revertColorPreview(); cancelDraft(); doc.marks.splice(selection, 1); selection = null; commit(); updateOptions(); render(); return; }
+  // 1 px nudge with Arrow keys (10 px with Shift) when a mark is selected.
+  if (selection !== null && doc.marks[selection] && (key === 'arrowleft' || key === 'arrowright' || key === 'arrowup' || key === 'arrowdown')) {
+    event.preventDefault();
+    const step = event.shiftKey ? 10 : 1;
+    const dx = key === 'arrowleft' ? -step : key === 'arrowright' ? step : 0;
+    const dy = key === 'arrowup' ? -step : key === 'arrowdown' ? step : 0;
+    doc.marks[selection] = moveMark(doc.marks[selection], dx, dy);
+    commit(); render(); return;
+  }
   // Enter on a focused button presses that button; on the picture it applies the crop.
   if (key === 'enter' && prefs.tool === 'crop' && !(target instanceof HTMLButtonElement)) { applyCrop(); return; }
   if (key === 'escape') {

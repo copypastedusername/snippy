@@ -240,13 +240,29 @@ const OverlayDraw = (() => {
     if (!session) return false;
     commitText();
     if (!inside(point)) return 'handled';
+    // Hold Alt or Ctrl to grab and move any already-drawn mark without leaving Draw mode.
+    if (event.altKey || event.ctrlKey) {
+      const index = hitMark(deps.context, session.marks, point, 6 * scale());
+      if (index !== null) {
+        session.draft = {
+          kind: 'move',
+          index,
+          start: point,
+          original: session.marks[index],
+          moved: false,
+        };
+        deps.requestRedraw();
+        return 'stroke';
+      }
+      return 'handled';
+    }
     if (session.tool === 'text') {
       openTextInput(point, event);
       return 'handled';
     }
     const mark = newMark(point);
     if (mark) {
-      session.draft = { mark, start: point };
+      session.draft = { kind: 'draw', mark, start: point };
       deps.requestRedraw();
       return 'stroke';
     }
@@ -256,7 +272,14 @@ const OverlayDraw = (() => {
   function pointerMove(point) {
     if (!session) return false;
     if (session.draft) {
-      grow(session.draft.mark, session.draft.start, clampToSelection(point));
+      if (session.draft.kind === 'move') {
+        const dx = point.x - session.draft.start.x;
+        const dy = point.y - session.draft.start.y;
+        session.marks[session.draft.index] = moveMark(session.draft.original, dx, dy);
+        if (dx !== 0 || dy !== 0) session.draft.moved = true;
+      } else {
+        grow(session.draft.mark, session.draft.start, clampToSelection(point));
+      }
       deps.requestRedraw();
     }
     return true;
@@ -265,13 +288,21 @@ const OverlayDraw = (() => {
   function pointerUp(point) {
     if (!session) return false;
     if (session.draft) {
-      if (point) {
-        grow(session.draft.mark, session.draft.start, clampToSelection(point));
+      if (session.draft.kind === 'move') {
+        if (point) {
+          const dx = point.x - session.draft.start.x;
+          const dy = point.y - session.draft.start.y;
+          session.marks[session.draft.index] = moveMark(session.draft.original, dx, dy);
+        }
+      } else {
+        if (point) {
+          grow(session.draft.mark, session.draft.start, clampToSelection(point));
+        }
+        const { mark } = session.draft;
+        const empty = ('w' in mark && (mark.w < 2 || mark.h < 2))
+          || ('x1' in mark && Math.hypot(mark.x2 - mark.x1, mark.y2 - mark.y1) < 3);
+        if (!empty) session.marks.push(mark);
       }
-      const { mark } = session.draft;
-      const empty = ('w' in mark && (mark.w < 2 || mark.h < 2))
-        || ('x1' in mark && Math.hypot(mark.x2 - mark.x1, mark.y2 - mark.y1) < 3);
-      if (!empty) session.marks.push(mark);
       session.draft = null;
       deps.requestRedraw();
     }
@@ -280,6 +311,9 @@ const OverlayDraw = (() => {
 
   function cancelDraft() {
     if (!session || !session.draft) return;
+    if (session.draft.kind === 'move' && session.marks[session.draft.index]) {
+      session.marks[session.draft.index] = session.draft.original;
+    }
     session.draft = null;
     deps.requestRedraw();
   }
@@ -380,7 +414,16 @@ const OverlayDraw = (() => {
     context.rect(x, y, width, height);
     context.clip();
     for (const mark of session.marks) drawMark(context, mark);
-    if (session.draft) drawMark(context, session.draft.mark);
+    if (session.draft?.kind === 'draw') drawMark(context, session.draft.mark);
+    if (session.draft?.kind === 'move' && session.marks[session.draft.index]) {
+      const b = markBounds(context, session.marks[session.draft.index]);
+      context.save();
+      context.setLineDash([5, 3]);
+      context.lineWidth = 1.5;
+      context.strokeStyle = '#4cc2ff';
+      context.strokeRect(b.x - 3, b.y - 3, b.w + 6, b.h + 6);
+      context.restore();
+    }
     context.restore();
   }
 

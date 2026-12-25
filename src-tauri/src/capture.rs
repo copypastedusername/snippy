@@ -152,6 +152,8 @@ fn run_capture(
 
     let origin = frame.origin;
     let size = frame.rgba.dimensions();
+    // Wake and stage the invisible overlay on the UI thread in parallel with window enumeration.
+    let staged = overlay::begin_stage_overlay(app, origin, size)?;
     let windows = winlist::top_level_windows(origin, size);
     let regions = winlist::window_regions(&windows, origin);
     let id = generation;
@@ -169,7 +171,7 @@ fn run_capture(
         monitors,
     });
     drop(session);
-    overlay::prepare_overlay(app, origin, size)?;
+    overlay::finish_prepare_overlay(app, staged)?;
 
     // The page reports a painted frame with `overlay_ready`. If it has not by now, revealing the
     // window would show a blank or previous frame: give the snip up and say why instead.

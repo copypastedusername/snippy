@@ -75,6 +75,16 @@ pub enum Outcome {
     Exit,
 }
 
+/// Fast-path handoff for `--screenclip` helper launches: if a ready Snippy receiver window is
+/// already present, deliver the arguments via `WM_COPYDATA` immediately without touching logs,
+/// querying WebView2, or enumerating processes. Returns true when accepted.
+pub fn try_fast_hand_over(args: &[String]) -> bool {
+    let Some(window) = receiver(None) else {
+        return false;
+    };
+    hand_over(window, args) == Some(ACCEPTED)
+}
+
 /// Claims the session for this process, or hands the launch to the copy that has it. The launch is
 /// never handed to `predecessor`: after an update that is the copy on its way out, and taking the
 /// launch would leave no Snippy running once it is gone.
@@ -330,6 +340,11 @@ unsafe extern "system" fn receive(
                 .filter(|arg| !arg.is_empty())
                 .map(str::to_owned),
         );
+    }
+    if crate::screenclip::is_screenclip_launch(&args) {
+        // Start capture immediately without waiting for the UI thread queue.
+        crate::start_default_snip(app);
+        return LRESULT(ACCEPTED);
     }
     let target = app.clone();
     if app

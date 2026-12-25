@@ -366,10 +366,9 @@ fn claim_hotkey() -> bool {
 
 fn start_snip() {
     let Some(app) = APP.get() else { return };
-    let handle = app.clone();
-    if let Err(error) = app.run_on_main_thread(move || crate::start_default_snip(&handle)) {
-        log::error!("Could not start the Win+Shift+S snip: {error}");
-    }
+    // `capture::request_start` is thread-safe and immediately spawns the capture worker, so
+    // calling it directly here avoids an extra round-trip through the UI message queue.
+    crate::start_default_snip(app);
 }
 
 /// Whether Explorer's own Win+S hotkeys (Search and Win+Shift+S) are turned off.

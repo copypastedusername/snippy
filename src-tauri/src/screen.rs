@@ -166,12 +166,10 @@ pub fn capture_virtual_screen(include_cursor: bool) -> Result<Frame, String> {
     }
 
     let bgra = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), byte_count) };
-    let mut rgba = vec![0_u8; byte_count];
-    for (source, destination) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-        destination[0] = source[2];
-        destination[1] = source[1];
-        destination[2] = source[0];
-        destination[3] = 255;
+    let mut rgba = bgra.to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
     }
     let rgba = RgbaImage::from_raw(width as u32, height as u32, rgba)
         .ok_or_else(|| "Failed to construct captured image".to_owned())?;

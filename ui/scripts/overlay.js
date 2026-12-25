@@ -1625,6 +1625,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 OverlayDraw.init({
   state,
+  context,
   requestRedraw,
   monitorBounds: monitorCssBounds,
   barScale: () => {

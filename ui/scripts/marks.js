@@ -172,3 +172,138 @@ function pixelate(target, mark) {
   }
   target.restore();
 }
+
+/** Bounding box of a mark in image coordinates, shared by editor and overlay Draw mode. */
+function markBounds(target, mark) {
+  switch (mark.type) {
+    case 'pen':
+    case 'highlighter': {
+      let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+      for (const [x, y] of mark.points) {
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+      }
+      const pad = mark.width / 2;
+      return { x: minX - pad, y: minY - pad, w: maxX - minX + 2 * pad, h: maxY - minY + 2 * pad };
+    }
+    case 'arrow':
+    case 'line': {
+      const pad = mark.width * 2;
+      const x = Math.min(mark.x1, mark.x2);
+      const y = Math.min(mark.y1, mark.y2);
+      return { x: x - pad, y: y - pad, w: Math.abs(mark.x2 - mark.x1) + 2 * pad, h: Math.abs(mark.y2 - mark.y1) + 2 * pad };
+    }
+    case 'text': {
+      target.save();
+      target.font = textFont(mark.size);
+      const lines = mark.text.split('\n');
+      const w = Math.max(...lines.map((line) => target.measureText(line).width));
+      target.restore();
+      return { x: mark.x, y: mark.y, w, h: lines.length * mark.size * 1.2 };
+    }
+    case 'emoji':
+      return { x: mark.x - mark.size / 2, y: mark.y - mark.size / 2, w: mark.size, h: mark.size };
+    default:
+      return { x: mark.x, y: mark.y, w: mark.w, h: mark.h };
+  }
+}
+
+/** Distance from `p` to the segment a–b. */
+function segmentDistance(p, ax, ay, bx, by) {
+  const dx = bx - ax; const dy = by - ay;
+  const length = dx * dx + dy * dy;
+  const t = length ? Math.max(0, Math.min(1, ((p.x - ax) * dx + (p.y - ay) * dy) / length)) : 0;
+  return Math.hypot(p.x - (ax + t * dx), p.y - (ay + t * dy));
+}
+
+/** Whether `point` touches what the mark actually draws (its stroke or filled area). */
+function markTouches(target, mark, point, slack) {
+  const reach = (mark.width ?? 0) / 2 + slack;
+  switch (mark.type) {
+    case 'pen':
+    case 'highlighter': {
+      if (mark.points.length === 1) return Math.hypot(point.x - mark.points[0][0], point.y - mark.points[0][1]) <= reach;
+      for (let i = 1; i < mark.points.length; i += 1) {
+        const [ax, ay] = mark.points[i - 1]; const [bx, by] = mark.points[i];
+        if (segmentDistance(point, ax, ay, bx, by) <= reach) return true;
+      }
+      return false;
+    }
+    case 'line':
+      return segmentDistance(point, mark.x1, mark.y1, mark.x2, mark.y2) <= reach;
+    case 'arrow': {
+      const head = arrowHead(mark);
+      return segmentDistance(point, mark.x1, mark.y1, mark.x2, mark.y2) <= reach
+        || segmentDistance(point, ...head[0], ...head[1]) <= reach
+        || segmentDistance(point, ...head[2], ...head[1]) <= reach;
+    }
+    case 'rect': {
+      const inside = point.x >= mark.x - reach && point.x <= mark.x + mark.w + reach
+        && point.y >= mark.y - reach && point.y <= mark.y + mark.h + reach;
+      if (!inside) return false;
+      if (mark.fill) return true;
+      const deep = point.x > mark.x + reach && point.x < mark.x + mark.w - reach
+        && point.y > mark.y + reach && point.y < mark.y + mark.h - reach;
+      return !deep;
+    }
+    case 'ellipse': {
+      const rx = mark.w / 2; const ry = mark.h / 2;
+      if (rx <= 0 || ry <= 0) return false;
+      const dx = point.x - (mark.x + rx);
+      const dy = point.y - (mark.y + ry);
+      const outer = (dx / (rx + reach)) ** 2 + (dy / (ry + reach)) ** 2;
+      if (outer > 1) return false;
+      if (mark.fill) return true;
+      const innerX = rx - reach;
+      const innerY = ry - reach;
+      if (innerX <= 0 || innerY <= 0) return true;
+      return (dx / innerX) ** 2 + (dy / innerY) ** 2 >= 1;
+    }
+    default: {
+      // Text, emoji and pixelated areas are solid: anywhere in their box counts.
+      const b = markBounds(target, mark);
+      return point.x >= b.x - slack && point.x <= b.x + b.w + slack
+        && point.y >= b.y - slack && point.y <= b.y + b.h + slack;
+    }
+  }
+}
+
+/** Whether `point` lies inside an unfilled rectangle or ellipse (used as a fallback pass). */
+function markInteriorContains(mark, point) {
+  if (mark.type === 'rect' && !mark.fill) {
+    return point.x >= mark.x && point.x <= mark.x + mark.w
+      && point.y >= mark.y && point.y <= mark.y + mark.h;
+  }
+  if (mark.type === 'ellipse' && !mark.fill) {
+    const rx = mark.w / 2; const ry = mark.h / 2;
+    if (rx <= 0 || ry <= 0) return false;
+    const dx = point.x - (mark.x + rx);
+    const dy = point.y - (mark.y + ry);
+    return (dx / rx) ** 2 + (dy / ry) ** 2 <= 1;
+  }
+  return false;
+}
+
+/**
+ * Topmost mark index under `point`: checks exact strokes/solid marks first (so text or arrows
+ * inside a hollow frame win), then falls back to the interior of hollow rectangles/ellipses so
+ * empty frames are still easy to grab.
+ */
+function hitMark(target, marks, point, slack) {
+  for (let index = marks.length - 1; index >= 0; index -= 1) {
+    if (markTouches(target, marks[index], point, slack)) return index;
+  }
+  for (let index = marks.length - 1; index >= 0; index -= 1) {
+    if (markInteriorContains(marks[index], point)) return index;
+  }
+  return null;
+}
+
+/** Returns a moved clone of `mark` translated by `(dx, dy)` in image pixels. */
+function moveMark(mark, dx, dy) {
+  const moved = structuredClone(mark);
+  if (moved.points) moved.points = moved.points.map(([x, y]) => [x + dx, y + dy]);
+  if ('x1' in moved) { moved.x1 += dx; moved.y1 += dy; moved.x2 += dx; moved.y2 += dy; }
+  if ('x' in moved) { moved.x += dx; moved.y += dy; }
+  return moved;
+}

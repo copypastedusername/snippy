@@ -265,6 +265,15 @@ pub fn run() {
         };
         std::process::exit(code);
     }
+    // Fast-path for fallback `ms-screenclip:` helper launches when Snippy is already running:
+    // forward immediately before logging, WebView2 probing, or process enumeration.
+    if screenclip::is_screenclip_launch(&args)
+        && !args.iter().any(|arg| arg == "--debug")
+        && updater::predecessor(&args).is_none()
+        && instances::try_fast_hand_over(&args)
+    {
+        return;
+    }
     // The crash hook first, then the startup trace (startup.log, and a console with --debug), so
     // even a start that shows nothing leaves a record of how far it got.
     crash::install();
