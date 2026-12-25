@@ -247,6 +247,9 @@ body {
 }
 
 .btn.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: var(--control-height);
   min-width: var(--control-height);
   height: var(--control-height);
@@ -412,7 +415,7 @@ input[type="range"]:active::-webkit-slider-thumb {
 }
 
 /* Sprite icons from icons.svg; outline glyphs inherit currentColor. */
-.icon {
+.icon:not(.btn) {
   flex: none;
   display: block;
   width: 20px;

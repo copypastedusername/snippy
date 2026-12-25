@@ -52,6 +52,7 @@ button, select, input[type="checkbox"], input[type="range"] { cursor: default; }
 .caption-button.close:hover { color: #ffffff; background: #c42b1c; }
 .caption-button.close:active { color: rgba(255, 255, 255, 0.7); background: #c83c31; }
 .caption-button:focus-visible { outline-offset: -2px; }
+.caption-button .icon { width: 16px; height: 16px; }
 
 .brand-icon { width: 24px; height: 24px; }
 .wordmark, .view-title {

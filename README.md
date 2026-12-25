@@ -313,7 +313,7 @@ every file from `icon.png` and replaces them with scaled-down copies (it also wr
 
 ## Support
 
-Snippy is free and open source. If it saves you time, you can
+Snippy is a free, open-source personal project. If it saves you time, you can support the author and
 [Buy me a coffee on Ko-fi](https://ko-fi.com/copypastedusername).
 
 ## Fonts
