@@ -121,9 +121,10 @@ fn clip(sound: CaptureSound) -> &'static [u8] {
 const RATE: u32 = 48_000;
 const RATE_F: f64 = RATE as f64;
 const CHANNELS: u16 = 2;
-/// Brief leading/trailing zero padding prevents WASAPI/driver pop or clipped first transients.
-const LEAD_SILENCE_MS: usize = 4;
-const TAIL_SILENCE_MS: usize = 14;
+/// Leading and trailing zero padding keeps Windows WaveOut/WASAPI from swallowing the first
+/// transient or cutting off the decay tail when closing short async clips.
+const LEAD_SILENCE_MS: usize = 12;
+const TAIL_SILENCE_MS: usize = 120;
 
 fn build(sound: CaptureSound) -> Vec<u8> {
     match sound {
@@ -136,172 +137,163 @@ fn build(sound: CaptureSound) -> Vec<u8> {
     }
 }
 
-/// Precision two-stage DSLR mechanical shutter: mirror/first curtain snap + chassis thump,
-/// followed 46 ms later by the firmer second curtain latch and micro-spring settle.
+/// Precision two-stage DSLR mechanical shutter (crisp): mirror/first curtain snap + chassis thump,
+/// followed 46 ms later by the firmer second curtain latch and a smooth, natural room decay.
 fn synth_shutter() -> Vec<u8> {
-    let mut buf = StereoBuf::new(165);
+    let mut buf = StereoBuf::new(380);
     let mut rng_l = Rng::new(0x51A7_7E11);
     let mut rng_r = Rng::new(0x9E37_79B9);
 
     // Stage 1 (0 ms): first curtain release + metallic leaf edge + camera body thump.
-    buf.add_noise_burst(0.0, 26.0, 3200.0, 1.9, 0.4, 5.5, 0.62, &mut rng_l, &mut rng_r);
-    buf.add_noise_burst(0.0, 18.0, 7400.0, 1.6, 0.25, 3.8, 0.34, &mut rng_l, &mut rng_r);
-    buf.add_chirp(0.0, 55.0, 230.0, 82.0, 9.0, 0.6, 18.0, 0.42, 0.0);
-    buf.add_tone(0.0, 28.0, 2180.0, 0.3, 7.0, 0.09, -0.14);
-    buf.add_tone(0.0, 22.0, 4520.0, 0.25, 5.0, 0.06, 0.14);
+    buf.add_noise_burst(0.0, 32.0, 2850.0, 1.8, 0.5, 6.5, 0.58, &mut rng_l, &mut rng_r);
+    buf.add_noise_burst(0.0, 20.0, 5400.0, 1.6, 0.35, 4.0, 0.24, &mut rng_l, &mut rng_r);
+    buf.add_chirp(0.0, 80.0, 215.0, 78.0, 10.0, 0.8, 24.0, 0.44, 0.0);
+    buf.add_tone(0.0, 45.0, 1960.0, 0.4, 9.0, 0.07, -0.14);
+    buf.add_tone(0.0, 32.0, 3820.0, 0.35, 6.0, 0.04, 0.14);
 
     // Stage 2 (46 ms): firmer second curtain latch + deeper chassis settle.
-    buf.add_noise_burst(46.0, 36.0, 2450.0, 1.7, 0.45, 8.5, 0.78, &mut rng_l, &mut rng_r);
-    buf.add_noise_burst(46.0, 26.0, 5600.0, 1.5, 0.3, 5.5, 0.38, &mut rng_l, &mut rng_r);
-    buf.add_chirp(46.0, 68.0, 185.0, 68.0, 11.0, 0.8, 24.0, 0.48, 0.0);
-    buf.add_tone(46.0, 36.0, 1740.0, 0.35, 11.0, 0.08, 0.12);
-    buf.add_tone(46.0, 26.0, 3890.0, 0.25, 6.5, 0.05, -0.12);
+    buf.add_noise_burst(46.0, 52.0, 2250.0, 1.7, 0.6, 10.5, 0.72, &mut rng_l, &mut rng_r);
+    buf.add_noise_burst(46.0, 34.0, 4500.0, 1.5, 0.4, 6.5, 0.26, &mut rng_l, &mut rng_r);
+    buf.add_chirp(46.0, 120.0, 175.0, 62.0, 13.0, 1.0, 34.0, 0.50, 0.0);
+    buf.add_tone(46.0, 65.0, 1620.0, 0.45, 14.0, 0.065, 0.12);
 
-    // Micro-spring settle tick (68 ms).
-    buf.add_noise_burst(68.0, 20.0, 4600.0, 2.4, 0.3, 4.5, 0.14, &mut rng_l, &mut rng_r);
+    // Subtle spring settle tick (70 ms).
+    buf.add_noise_burst(70.0, 36.0, 3400.0, 2.2, 0.5, 6.5, 0.10, &mut rng_l, &mut rng_r);
 
-    buf.add_early_reflections(0.14, 4200.0);
-    buf.finalize(0.19, 0.86)
+    buf.add_room_tail(0.22, 0.42, 3000.0);
+    buf.finalize(0.155, 0.80, 90.0)
 }
 
-/// Ultra-crisp tactile haptic/switch snap (~75 ms): fast ceramic/polymer impulse, tight low
-/// "thock", and a subtle 12 ms precision release detent. Zero fatigue during rapid snipping.
+/// Crisp tactile switch snap (crisp): fast polymer/ceramic click, tight low "thock", and a subtle
+/// 13 ms release detent followed by a smooth, natural room decay.
 fn synth_snap() -> Vec<u8> {
-    let mut buf = StereoBuf::new(80);
+    let mut buf = StereoBuf::new(280);
     let mut rng_l = Rng::new(0xC10C_4E01);
     let mut rng_r = Rng::new(0xA5A5_1337);
 
-    // Crisp transient + airy top sparkle.
-    buf.add_noise_burst(0.0, 16.0, 3900.0, 1.8, 0.25, 3.4, 0.58, &mut rng_l, &mut rng_r);
-    buf.add_noise_burst(0.0, 12.0, 8400.0, 1.5, 0.2, 2.2, 0.26, &mut rng_l, &mut rng_r);
+    // Crisp transient without harsh ultrasonic hiss.
+    buf.add_noise_burst(0.0, 24.0, 3300.0, 1.8, 0.35, 4.2, 0.52, &mut rng_l, &mut rng_r);
+    buf.add_noise_burst(0.0, 16.0, 5600.0, 1.5, 0.3, 2.6, 0.17, &mut rng_l, &mut rng_r);
 
     // Ceramic/polymer modal pair + tight physical thock.
-    buf.add_tone(0.0, 24.0, 1320.0, 0.25, 5.8, 0.42, -0.09);
-    buf.add_tone(0.0, 18.0, 2840.0, 0.2, 3.8, 0.24, 0.09);
-    buf.add_chirp(0.5, 34.0, 340.0, 98.0, 5.0, 0.4, 11.0, 0.52, 0.0);
+    buf.add_tone(0.0, 48.0, 1180.0, 0.35, 8.5, 0.38, -0.09);
+    buf.add_tone(0.0, 34.0, 2420.0, 0.3, 5.4, 0.18, 0.09);
+    buf.add_chirp(0.5, 80.0, 310.0, 90.0, 6.5, 0.5, 17.0, 0.54, 0.0);
 
-    // Subtle release detent at 12 ms.
-    buf.add_tone(12.0, 16.0, 3300.0, 0.2, 2.8, 0.14, 0.05);
-    buf.add_noise_burst(12.0, 14.0, 5200.0, 2.0, 0.2, 2.5, 0.12, &mut rng_l, &mut rng_r);
+    // Subtle release detent at 13 ms.
+    buf.add_tone(13.0, 32.0, 2750.0, 0.3, 4.2, 0.10, 0.05);
+    buf.add_noise_burst(13.0, 24.0, 4100.0, 2.0, 0.35, 3.5, 0.09, &mut rng_l, &mut rng_r);
 
-    buf.add_early_reflections(0.08, 5200.0);
-    buf.finalize(0.185, 0.86)
+    buf.add_room_tail(0.18, 0.38, 3200.0);
+    buf.finalize(0.145, 0.78, 75.0)
 }
 
-/// Smooth modern droplet/bubble pop (~105 ms): clean phase-continuous rising pitch body with warm
-/// harmonic roundness and a soft peak air-pop transient.
+/// Velvet droplet/marimba pop (soft): smooth rising pitch body in a warm mid register that rings
+/// out gently with a natural soft room decay.
 fn synth_pop() -> Vec<u8> {
-    let mut buf = StereoBuf::new(105);
+    let mut buf = StereoBuf::new(400);
     let mut rng_l = Rng::new(0x0B0B_B1E1);
     let mut rng_r = Rng::new(0x0B0B_B1E2);
 
-    // Rising fundamental (290 Hz -> 760 Hz) + gentle stereo-widened 2nd harmonic.
-    let frames = ms_to_frames(95.0);
+    // Smooth rising fundamental (220 Hz -> 520 Hz) + warm lowpassed 2nd harmonic.
+    let frames = ms_to_frames(340.0);
     let mut phase = 0.0;
+    let mut lp_l = Biquad::lowpass(2400.0, 0.707);
+    let mut lp_r = Biquad::lowpass(2400.0, 0.707);
     for i in 0..frames {
         let t = i as f64 / RATE_F;
-        let freq = 760.0 - 470.0 * (-t / 0.016).exp();
+        let freq = 520.0 - 300.0 * (-t / 0.024).exp();
         phase += 2.0 * PI * freq / RATE_F;
-        let env_main = ad_env(t, 0.0022, 0.028);
-        let env_h2 = ad_env(t, 0.0020, 0.013);
-        let base = phase.sin() * env_main * 0.85;
-        let h2_l = (2.0 * phase + 0.18).sin() * env_h2 * 0.14;
-        let h2_r = (2.0 * phase - 0.18).sin() * env_h2 * 0.14;
-        buf.add_stereo_frame(i, base + h2_l, base + h2_r);
+        let env_main = ad_env(t, 0.006, 0.056);
+        let env_h2 = ad_env(t, 0.0055, 0.024);
+        let base = phase.sin() * env_main * 0.88;
+        let h2_l = (2.0 * phase + 0.16).sin() * env_h2 * 0.12;
+        let h2_r = (2.0 * phase - 0.16).sin() * env_h2 * 0.12;
+        buf.add_stereo_frame(i, lp_l.process(base + h2_l), lp_r.process(base + h2_r));
     }
 
-    // Crisp droplet release right as the pitch crests.
-    buf.add_noise_burst(16.0, 24.0, 2100.0, 3.0, 0.8, 5.0, 0.18, &mut rng_l, &mut rng_r);
-    buf.add_tone(15.0, 48.0, 1480.0, 1.5, 16.0, 0.12, 0.0);
+    // Gentle airy crest right as the pitch settles.
+    buf.add_noise_burst(18.0, 42.0, 1400.0, 2.8, 3.0, 10.0, 0.08, &mut rng_l, &mut rng_r);
+    buf.add_tone(18.0, 140.0, 1040.0, 4.5, 32.0, 0.09, 0.0);
 
-    buf.add_early_reflections(0.10, 4800.0);
-    buf.finalize(0.165, 0.82)
+    buf.add_room_tail(0.24, 0.46, 2600.0);
+    buf.finalize(0.14, 0.74, 110.0)
 }
 
-/// Sleek frosted-glass stereo micro-chord (~280 ms): staggered D6 + A6 fifth with crystalline
-/// harmonic overtones and a delicate high D7 sparkle.
+/// Warm frosted-glass stereo chord (soft): staggered D5 + A5 fifth with gentle D6 overtone that
+/// blooms smoothly and dissolves completely into silence.
 fn synth_chime() -> Vec<u8> {
-    let mut buf = StereoBuf::new(280);
-    let mut rng_l = Rng::new(0x61A5_5001);
-    let mut rng_r = Rng::new(0x61A5_5002);
+    let mut buf = StereoBuf::new(860);
 
-    // Note 1: D6 (1174.66 Hz), panned slightly left.
-    buf.add_tone(0.0, 260.0, 1174.66, 2.0, 130.0, 0.55, -0.22);
-    buf.add_tone(0.0, 150.0, 2349.32, 1.5, 52.0, 0.18, -0.18);
-    buf.add_tone(0.0, 80.0, 3530.0, 1.0, 22.0, 0.06, -0.25);
-    buf.add_noise_burst(0.0, 14.0, 3400.0, 2.0, 0.5, 3.0, 0.08, &mut rng_l, &mut rng_r);
+    // Note 1: D5 (587.33 Hz), panned gently left.
+    buf.add_tone(0.0, 760.0, 587.33, 7.5, 165.0, 0.62, -0.20);
+    buf.add_tone(0.0, 420.0, 1174.66, 6.0, 78.0, 0.15, -0.16);
+    buf.add_tone(0.0, 220.0, 1762.0, 5.0, 38.0, 0.04, -0.22);
 
-    // Note 2: A6 (1760.00 Hz, pure fifth), panned slightly right.
-    buf.add_tone(28.0, 250.0, 1760.00, 2.5, 155.0, 0.52, 0.22);
-    buf.add_tone(28.0, 140.0, 3520.00, 1.8, 55.0, 0.13, 0.18);
-    buf.add_noise_burst(28.0, 14.0, 4100.0, 2.2, 0.5, 2.6, 0.06, &mut rng_l, &mut rng_r);
+    // Note 2: A5 (880.00 Hz, pure fifth), panned gently right.
+    buf.add_tone(48.0, 740.0, 880.00, 8.5, 175.0, 0.56, 0.20);
+    buf.add_tone(48.0, 360.0, 1760.00, 6.5, 72.0, 0.09, 0.16);
 
-    // High D7 air sparkle to seal the chord.
-    buf.add_tone(52.0, 190.0, 2349.32, 3.0, 88.0, 0.11, 0.0);
+    // Delicate D6 shimmer sealing the fifth without piercing highs.
+    buf.add_tone(92.0, 620.0, 1174.66, 10.0, 135.0, 0.10, 0.0);
 
-    buf.add_early_reflections(0.18, 5500.0);
-    buf.finalize(0.145, 0.78)
+    buf.add_room_tail(0.28, 0.54, 2600.0);
+    buf.finalize(0.13, 0.70, 180.0)
 }
 
-/// Iconic twin-chirp camera autofocus confirmation (~135 ms): subtle button half-press tick
-/// followed by two silky, click-free C7 confirmation pulses.
+/// Gentle twin-tone focus lock (soft): two silky, click-free confirmation tones (A5 -> E6) with
+/// natural exponential decay and a soft stereo tail.
 fn synth_focus() -> Vec<u8> {
-    let mut buf = StereoBuf::new(135);
-    let mut rng_l = Rng::new(0xAF0C_0501);
-    let mut rng_r = Rng::new(0xAF0C_0502);
+    let mut buf = StereoBuf::new(540);
 
-    // Tiny half-press tactile pre-tick.
-    buf.add_noise_burst(0.0, 12.0, 4200.0, 2.0, 0.25, 2.5, 0.15, &mut rng_l, &mut rng_r);
+    // Tone 1 (0 ms) at A5 (880 Hz), softly decaying into Tone 2.
+    buf.add_tone(0.0, 260.0, 880.00, 6.5, 42.0, 0.54, -0.12);
+    buf.add_tone(0.0, 200.0, 440.00, 7.0, 48.0, 0.18, -0.08);
 
-    // Chirp 1 (4 ms, 26 ms window).
-    buf.add_windowed_chirp(4.0, 26.0, 3.0, 6.5, 2093.00, 0.16, 0.0, -0.08);
+    // Tone 2 (72 ms) at E6 (1318.51 Hz, warm fifth up), ringing out smoothly to silence.
+    buf.add_tone(72.0, 420.0, 1318.51, 7.5, 92.0, 0.50, 0.12);
+    buf.add_tone(72.0, 340.0, 659.25, 8.0, 85.0, 0.18, 0.08);
+    buf.add_tone(72.0, 210.0, 1977.77, 8.0, 42.0, 0.04, 0.14);
 
-    // Chirp 2 (44 ms, 32 ms window) with subtle fifth lock-in sparkle.
-    buf.add_windowed_chirp(44.0, 32.0, 2.5, 9.0, 2093.00, 0.14, 0.07, 0.08);
-
-    buf.add_early_reflections(0.10, 5000.0);
-    // Pure 2.1 kHz tones sit at peak ear sensitivity, so keep RMS gentler to match other presets.
-    buf.finalize(0.12, 0.65)
+    buf.add_room_tail(0.25, 0.50, 2600.0);
+    buf.finalize(0.125, 0.68, 140.0)
 }
 
-/// Modern futuristic FM-pluck capture pulse (~205 ms): tight micro-click + sub punch under a
-/// wide stereo pitch-glided FM pluck (D5 -> A5) whose harmonics melt from glassy to silky.
+/// Silky warm FM-pluck capture pulse (soft): gentle sub cushion under a wide stereo pitch-glided
+/// pluck (D4 -> A4) filtered through a warm lowpass with a long, unhurried decay.
 fn synth_pulse() -> Vec<u8> {
-    let mut buf = StereoBuf::new(205);
-    let mut rng_l = Rng::new(0xF015_E001);
-    let mut rng_r = Rng::new(0xF015_E002);
+    let mut buf = StereoBuf::new(700);
 
-    // Crisp transient tick + clean sub-punch.
-    buf.add_noise_burst(0.0, 14.0, 5400.0, 1.8, 0.25, 2.8, 0.28, &mut rng_l, &mut rng_r);
-    buf.add_chirp(0.0, 75.0, 175.0, 72.0, 12.0, 0.8, 32.0, 0.42, 0.0);
+    // Warm sub cushion (no harsh high-frequency click).
+    buf.add_chirp(0.0, 220.0, 145.0, 66.0, 20.0, 5.0, 58.0, 0.36, 0.0);
 
-    // Wide stereo 2-op FM pluck gliding D5 (587.33 Hz) -> A5 (880 Hz).
-    let frames = ms_to_frames(195.0);
+    // Wide stereo 2-op FM pluck gliding D4 (293.66 Hz) -> A4 (440 Hz).
+    let frames = ms_to_frames(640.0);
     let mut car_l = 0.0;
     let mut car_r = 0.0;
     let mut mod_l = 0.0;
     let mut mod_r = 0.0;
-    let mut lp_l = Biquad::lowpass(6800.0, 0.707);
-    let mut lp_r = Biquad::lowpass(6800.0, 0.707);
+    let mut lp_l = Biquad::lowpass(2300.0, 0.707);
+    let mut lp_r = Biquad::lowpass(2300.0, 0.707);
     for i in 0..frames {
         let t = i as f64 / RATE_F;
-        let base_freq = 880.0 - 292.67 * (-t / 0.007).exp();
-        let freq_l = base_freq - 2.2;
-        let freq_r = base_freq + 2.2;
+        let base_freq = 440.0 - 146.34 * (-t / 0.014).exp();
+        let freq_l = base_freq - 1.3;
+        let freq_r = base_freq + 1.3;
         car_l += 2.0 * PI * freq_l / RATE_F;
         car_r += 2.0 * PI * freq_r / RATE_F;
         mod_l += 2.0 * PI * (freq_l * 2.0) / RATE_F;
         mod_r += 2.0 * PI * (freq_r * 2.0) / RATE_F;
 
-        let fm_index = 1.45 * (-t / 0.028).exp() + 0.06;
-        let env = ad_env(t, 0.0018, 0.095);
-        let l = lp_l.process((car_l + fm_index * mod_l.sin()).sin()) * env * 0.62;
-        let r = lp_r.process((car_r + fm_index * mod_r.sin()).sin()) * env * 0.62;
+        let fm_index = 0.65 * (-t / 0.045).exp() + 0.03;
+        let env = ad_env(t, 0.006, 0.145);
+        let l = lp_l.process((car_l + fm_index * mod_l.sin()).sin()) * env * 0.66;
+        let r = lp_r.process((car_r + fm_index * mod_r.sin()).sin()) * env * 0.66;
         buf.add_stereo_frame(i, l, r);
     }
 
-    buf.add_early_reflections(0.16, 5400.0);
-    buf.finalize(0.155, 0.82)
+    buf.add_room_tail(0.26, 0.52, 2400.0);
+    buf.finalize(0.135, 0.72, 160.0)
 }
 
 struct StereoBuf {
@@ -425,70 +417,43 @@ impl StereoBuf {
         }
     }
 
-    /// Adds a smooth Tukey-windowed confirmation chirp (used by Focus lock).
-    #[allow(clippy::too_many_arguments)]
-    fn add_windowed_chirp(
-        &mut self,
-        start_ms: f64,
-        duration_ms: f64,
-        fade_in_ms: f64,
-        fade_out_ms: f64,
-        freq_hz: f64,
-        sub_gain: f64,
-        sparkle_gain: f64,
-        pan: f64,
-    ) {
-        let start = ms_to_frames(start_ms);
-        let len = ms_to_frames(duration_ms);
-        let dur = duration_ms * 0.001;
-        let fade_in = fade_in_ms * 0.001;
-        let fade_out = fade_out_ms * 0.001;
-        let step = 2.0 * PI * freq_hz / RATE_F;
-        for i in 0..len {
-            let t = i as f64 / RATE_F;
-            let win_in = if t < fade_in {
-                0.5 - 0.5 * (PI * t / fade_in).cos()
-            } else {
-                1.0
-            };
-            let rem = (dur - t).max(0.0);
-            let win_out = if rem < fade_out {
-                0.5 - 0.5 * (PI * rem / fade_out).cos()
-            } else {
-                1.0
-            };
-            let phase = i as f64 * step;
-            let body = phase.sin() * 0.80
-                + (phase * 0.5).sin() * sub_gain
-                + (phase * 2.0).sin() * 0.04
-                + (phase * 1.5).sin() * sparkle_gain * (-t / 0.014).exp();
-            self.add_pan_frame(start + i, body * win_in * win_out, pan);
-        }
-    }
-
-    /// Adds three subtle, lowpass-damped stereo early reflections for realistic acoustic space.
-    fn add_early_reflections(&mut self, mix: f64, cutoff_hz: f64) {
-        const TAPS: [(f64, f64, f64, f64); 3] = [
-            (6.1, 7.3, 0.52, -0.35),
-            (11.7, 13.4, 0.34, 0.35),
-            (18.8, 21.1, 0.20, -0.20),
-        ];
-        let dry_l = self.left.clone();
-        let dry_r = self.right.clone();
+    /// Adds a smooth, lowpass-damped stereo room tail (four parallel damped comb lines with gentle
+    /// stereo decorrelation) so every sound dissolves naturally instead of cutting off into silence.
+    fn add_room_tail(&mut self, mix: f64, feedback: f64, cutoff_hz: f64) {
+        const COMBS_L: [f64; 4] = [19.3, 27.1, 35.7, 44.3];
+        const COMBS_R: [f64; 4] = [21.1, 29.3, 37.9, 46.7];
         let n = self.left.len();
+        let fb = feedback.clamp(0.0, 0.72);
+        let alpha = (2.0 * PI * cutoff_hz / RATE_F).clamp(0.02, 0.85);
+
         let mut wet_l = vec![0.0; n];
         let mut wet_r = vec![0.0; n];
-
-        for (dl_ms, dr_ms, gain, cross) in TAPS {
-            let dl = ms_to_frames(dl_ms);
-            let dr = ms_to_frames(dr_ms);
+        for k in 0..4 {
+            let dl = ms_to_frames(COMBS_L[k]);
+            let dr = ms_to_frames(COMBS_R[k]);
+            let mut line_l = vec![0.0; dl];
+            let mut line_r = vec![0.0; dr];
+            let mut pos_l = 0usize;
+            let mut pos_r = 0usize;
+            let mut damp_l = 0.0;
+            let mut damp_r = 0.0;
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
             for i in 0..n {
-                if i >= dl {
-                    wet_l[i] += (dry_l[i - dl] * (1.0 - cross.abs()) + dry_r[i - dl] * cross) * gain;
-                }
-                if i >= dr {
-                    wet_r[i] += (dry_r[i - dr] * (1.0 - cross.abs()) - dry_l[i - dr] * cross) * gain;
-                }
+                let in_l = self.left[i] * 0.75 + self.right[i] * 0.25;
+                let in_r = self.right[i] * 0.75 + self.left[i] * 0.25;
+
+                let delayed_l = line_l[pos_l];
+                damp_l += alpha * (delayed_l - damp_l);
+                line_l[pos_l] = in_l + damp_l * fb;
+                pos_l = (pos_l + 1) % dl;
+
+                let delayed_r = line_r[pos_r];
+                damp_r += alpha * (delayed_r - damp_r);
+                line_r[pos_r] = in_r + damp_r * fb;
+                pos_r = (pos_r + 1) % dr;
+
+                wet_l[i] += delayed_l * 0.25 * sign;
+                wet_r[i] += delayed_r * 0.25 * sign;
             }
         }
 
@@ -502,7 +467,7 @@ impl StereoBuf {
 
     /// Removes DC offset, fades the tail cleanly, matches perceived RMS loudness under a peak
     /// ceiling with gentle soft-clipping, pads with silent guard bands, and encodes 48 kHz WAV.
-    fn finalize(mut self, target_rms: f64, max_peak: f64) -> Vec<u8> {
+    fn finalize(mut self, target_rms: f64, max_peak: f64, fade_ms: f64) -> Vec<u8> {
         let n = self.left.len();
 
         // 25 Hz highpass removes any residual DC offset before normalization.
@@ -513,8 +478,8 @@ impl StereoBuf {
             self.right[i] = dc_r.process(self.right[i]);
         }
 
-        // Smooth 6 ms tail fade-out so the buffer always returns cleanly to zero.
-        let fade_len = ms_to_frames(6.0).min(n);
+        // Smooth tail fade-out so the buffer always returns naturally to zero.
+        let fade_len = ms_to_frames(fade_ms).min(n);
         for k in 0..fade_len {
             let w = 0.5 + 0.5 * (PI * k as f64 / fade_len as f64).cos();
             let idx = n - fade_len + k;
@@ -785,11 +750,11 @@ mod tests {
 
             let frames = pcm.samples.len() / usize::from(CHANNELS);
             assert!(frames > RATE as usize / 20, "{sound:?} too short");
-            assert!(frames < RATE as usize / 2, "{sound:?} too long");
+            assert!(frames < RATE as usize * 5 / 4, "{sound:?} too long");
 
-            // Guard silence at start and end prevents driver clicks.
-            let lead_check = ms_to_frames(2.0) * usize::from(CHANNELS);
-            let tail_check = ms_to_frames(8.0) * usize::from(CHANNELS);
+            // Guard silence at start and end prevents driver clicks and tail cutoff.
+            let lead_check = ms_to_frames(8.0) * usize::from(CHANNELS);
+            let tail_check = ms_to_frames(100.0) * usize::from(CHANNELS);
             assert!(
                 pcm.samples[..lead_check].iter().all(|&s| s == 0),
                 "{sound:?} lacks leading silence"
@@ -842,7 +807,7 @@ mod tests {
                 )
             };
             assert!(played.as_bool(), "{sound:?}");
-            std::thread::sleep(std::time::Duration::from_millis(220));
+            std::thread::sleep(std::time::Duration::from_millis(450));
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::config::CaptureMode;
 use crate::{capture, keyhook, AppState};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -12,12 +12,19 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 /// main thread needs that lock to deliver a pressed hotkey: pressing one at that moment deadlocked
 /// the UI. `unregister_multiple` does not hold the lock while waiting.
 static REGISTERED: Mutex<Vec<Shortcut>> = Mutex::new(Vec::new());
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether global shortcuts are temporarily paused (e.g. while recording a new binding).
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Acquire)
+}
 
 /// Releases every global hotkey, e.g. while the settings page records a new binding.
 pub fn unregister(app: &tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _guard = crate::lock(&state.shortcuts, "shortcut")?;
-    let hook_result = keyhook::set_active(app, false);
+    PAUSED.store(true, Ordering::Release);
+    let hook_result = keyhook::set_targets(app, keyhook::Targets::default());
     let release_result = release_all(app);
     hook_result?;
     release_result
@@ -49,6 +56,7 @@ pub fn register(app: &tauri::AppHandle) {
         log::warn!("Shortcut lock is poisoned; global shortcuts were not registered");
         return;
     };
+    PAUSED.store(false, Ordering::Release);
     if let Err(error) = release_all(app) {
         log::warn!("{error}");
     }
@@ -95,24 +103,47 @@ pub fn register(app: &tauri::AppHandle) {
     // Explorer holds Win+Shift+S on both Windows 10 and Windows 11. Taking it with `keyhook`
     // (which prefers an ordinary hotkey if Explorer ever leaves it free, otherwise a low-level
     // hook) freezes the screen in <5 ms instead of waiting 300–700 ms for Windows 11's
-    // `ms-screenclip:` protocol to spawn a helper process. The protocol link stays registered as
+    // `ms-screenclip:` protocol to spawn a helper process. Both protocol links stay registered as
     // a fallback when Snippy is closed or an elevated window has focus while Snippy is unelevated.
     let hook_win_shift_s = !win_shift_s_bound && behavior.handle_screenclip;
-    if let Err(error) = keyhook::set_active(app, hook_win_shift_s) {
+    let print_screen_hotkey_claimed = if print_screen_bound {
+        true
+    } else if behavior.handle_print_screen
+        && crate::screenclip::windows_routes_print_screen() == Some(false)
+    {
+        claim(app, PRINT_SCREEN)
+    } else {
+        false
+    };
+    let hook_print_screen =
+        !print_screen_bound && behavior.handle_print_screen && !print_screen_hotkey_claimed;
+    let targets = keyhook::Targets {
+        win_shift_s: hook_win_shift_s,
+        print_screen: hook_print_screen,
+    };
+    if let Err(error) = keyhook::set_targets(app, targets) {
         log::warn!("{error}");
-        failures.push(format!("Win+Shift+S ({error})"));
+        let label = match (hook_win_shift_s, hook_print_screen) {
+            (true, true) => "Win+Shift+S, Print Screen",
+            (true, false) => "Win+Shift+S",
+            (false, true) => "Print Screen",
+            (false, false) => "Windows shortcuts",
+        };
+        failures.push(format!("{label} ({error})"));
     }
     let owns_win_shift_s = if win_shift_s_bound {
         true
     } else if hook_win_shift_s {
-        keyhook::is_active()
+        keyhook::is_win_shift_s_active()
     } else {
         false
     };
-    let owns_print_screen = if print_screen_bound {
+    let owns_print_screen = if print_screen_hotkey_claimed {
         true
+    } else if hook_print_screen {
+        keyhook::is_print_screen_active()
     } else {
-        behavior.handle_print_screen && claim(app, PRINT_SCREEN)
+        false
     };
     state
         .screenclip_hotkey
@@ -124,6 +155,42 @@ pub fn register(app: &tauri::AppHandle) {
     // any stale error shown from an earlier registration attempt.
     if let Err(error) = app.emit("shortcut-errors", &failures) {
         log::warn!("Could not report hotkey errors: {error}");
+    }
+}
+
+/// Re-registers shortcuts if Print Screen needs to switch to the keyboard hook or lost its claim
+/// (for example after Windows' Print Screen setting changed while Snippy was running).
+pub fn resync_print_screen_if_needed(app: &tauri::AppHandle) {
+    if is_paused() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let Ok(config) = state.config() else {
+        return;
+    };
+    if !config.behavior.handle_print_screen {
+        return;
+    }
+    let print_screen_bound = !config.behavior.windows_shortcuts_only
+        && parse(PRINT_SCREEN).ok().is_some_and(|shortcut| {
+            let hotkeys = &config.hotkeys;
+            [
+                &hotkeys.rectangle,
+                &hotkeys.freeform,
+                &hotkeys.window,
+                &hotkeys.fullscreen,
+            ]
+            .iter()
+            .any(|binding| parse(binding).ok() == Some(shortcut))
+        });
+    if print_screen_bound {
+        return;
+    }
+    let should_hook = crate::screenclip::windows_routes_print_screen() != Some(false);
+    let hooked = keyhook::is_print_screen_active();
+    let claimed = state.print_screen_hotkey.load(Ordering::Acquire);
+    if (!claimed && !hooked) || (should_hook && !hooked) {
+        register(app);
     }
 }
 

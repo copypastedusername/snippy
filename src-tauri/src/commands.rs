@@ -166,8 +166,10 @@ fn windows_shortcuts_changed(previous: &Config, next: &Config) -> bool {
 pub struct WindowsShortcutStatus {
     /// Snippy holds Win+Shift+S itself (Windows left it free).
     pub win_shift_s_taken: bool,
-    /// Windows 10: Snippy takes Win+Shift+S from Windows (a keyboard hook, and the hotkey when free).
+    /// Snippy takes Win+Shift+S from Windows (a keyboard hook, and the hotkey when free).
     pub win_shift_s_hooked: bool,
+    /// Snippy takes bare Print Screen via the keyboard hook.
+    pub print_screen_hooked: bool,
     /// Windows 10: Explorer's own Win+S hotkeys (Search, Win+Shift+S) are turned off.
     pub windows_hotkey_off: bool,
     /// Windows 10: whether Windows' own clipping overlay is in place or turned off by Snippy.
@@ -222,6 +224,7 @@ pub async fn windows_shortcut_status(
     app: tauri::AppHandle,
 ) -> Result<WindowsShortcutStatus, String> {
     blocking("Shortcut status", move || {
+        shortcuts::resync_print_screen_if_needed(&app);
         let state = app.state::<AppState>();
         let load =
             |flag: &std::sync::atomic::AtomicBool| flag.load(std::sync::atomic::Ordering::Acquire);
@@ -240,7 +243,8 @@ pub async fn windows_shortcut_status(
             .find_map(|(_, handler)| handler.as_ref().map(|(name, _)| name.clone()));
         Ok(WindowsShortcutStatus {
             win_shift_s_taken: load(&state.screenclip_hotkey),
-            win_shift_s_hooked: crate::keyhook::is_active(),
+            win_shift_s_hooked: crate::keyhook::is_win_shift_s_active(),
+            print_screen_hooked: crate::keyhook::is_print_screen_active(),
             windows_hotkey_off: crate::keyhook::windows_hotkey_off(),
             windows_overlay: crate::windows_overlay::status(),
             print_screen_taken: load(&state.print_screen_hotkey),

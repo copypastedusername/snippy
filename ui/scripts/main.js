@@ -26,7 +26,7 @@ let shortcutStatusSeq = 0;
 let statusTimer = null;
 let statusKind = 'loading';
 let shortcutErrorActive = false;
-let windowsShortcutStatus = { win_shift_s_taken: false, win_shift_s_hooked: false, windows_hotkey_off: false, windows_overlay: 'unsupported', print_screen_taken: false, print_screen_by_windows: false, windows_build: null, closed_handler: null, closed_handler_is_snippy: false, links_to_set: [] };
+let windowsShortcutStatus = { win_shift_s_taken: false, win_shift_s_hooked: false, print_screen_hooked: false, windows_hotkey_off: false, windows_overlay: 'unsupported', print_screen_taken: false, print_screen_by_windows: false, windows_build: null, closed_handler: null, closed_handler_is_snippy: false, links_to_set: [] };
 let readyReported = false;
 /** How long the first paint waits for the recent captures before showing the window anyway. */
 const RECENTS_HEAD_START_MS = 400;
@@ -171,27 +171,22 @@ async function call(cmd, args = undefined) {
 }
 
 /**
- * Default apps differs between Windows 10 and 11: give the steps for the one in use, naming each
- * link that still opens another app.
+ * Default apps differs between Windows 10 and 11: give the steps for the one in use, always naming
+ * both MS-SCREENCLIP and MS-SCREENSKETCH so both links stay assigned to Snippy.
  */
-function renderDefaultAppsSteps(build, links) {
+function renderDefaultAppsSteps(build) {
   const windows10 = Number.isFinite(build) && build < 22000;
-  // Link names come from Snippy itself; anything else is dropped rather than put into the HTML.
-  const known = Array.isArray(links) ? links.filter((link) => /^MS-[A-Z]+$/.test(link)) : [];
-  const names = (known.length ? known : ['MS-SCREENCLIP'])
-    .map((link) => `<b>${link}</b>`)
-    .join(' and ');
-  const each = names.includes(' and ') ? ' for each' : '';
+  const names = '<b>MS-SCREENCLIP</b> and <b>MS-SCREENSKETCH</b>';
   const steps = windows10
     ? [
         'Click <b>Open Default apps</b>.',
         'Scroll down and click <b>Choose default apps by protocol</b>.',
-        `Find ${names}, click the app next to it and choose <b>Snippy</b>${each}.`,
+        `Find ${names}, click the app next to it and choose <b>Snippy</b> for each.`,
       ]
     : [
         'Click <b>Open Default apps</b> — Windows opens Snippy\'s page.',
         `Find ${names} in the list and click the app shown next to it.`,
-        `Choose <b>Snippy</b>${each}.`,
+        'Choose <b>Snippy</b> for each.',
       ];
   elements.defaultAppsSteps.replaceChildren(...steps.map((html) => {
     const item = document.createElement('li');
@@ -308,20 +303,22 @@ function updateWindowsShortcuts() {
   const printScreen = Boolean(behavior.handle_print_screen);
   const handler = status.closed_handler || 'the Snipping Tool';
 
-  // Win+Shift+S reaches Snippy for sure only as the ms-screenclip: link's default app: Explorer
-  // can take the key even when Snippy's own registration of it succeeded (Windows 10 does).
-  // Windows 10 ignores the link for this key; Snippy takes it with a keyboard hook there.
-  const winShiftSReady =
-    Boolean(status.closed_handler_is_snippy) || Boolean(status.win_shift_s_hooked);
+  const anyWindowsKey = winShiftS || printScreen;
+  const linksReady = Boolean(status.closed_handler_is_snippy);
+
+  // Both MS-SCREENCLIP and MS-SCREENSKETCH must point to Snippy so Windows never opens its own
+  // Snipping Tool (including when Snippy is closed or behind an elevated window).
   elements.screenclipNote.textContent = !winShiftS
     ? 'Snip with the Windows screenshot shortcut.'
-    : status.win_shift_s_hooked
-      ? 'Snippy takes this key before Windows does.'
-      : winShiftSReady
-      ? 'Windows passes this key to Snippy.'
-      : status.win_shift_s_taken
-        ? 'Snippy registered this key, but Windows may still take it first.'
-        : 'Windows takes this key first.';
+    : linksReady
+      ? (status.win_shift_s_hooked
+        ? 'Snippy takes this key before Windows does.'
+        : 'Windows passes this key to Snippy.')
+      : status.win_shift_s_hooked
+        ? 'Snippy takes this key while running. Set Snippy in Default apps below so Windows always opens Snippy.'
+        : status.win_shift_s_taken
+          ? 'Snippy registered this key, but Windows may still take it first. Set Snippy in Default apps below.'
+          : 'Windows takes this key first. Set Snippy in Default apps below.';
 
   // Windows 10 only: Explorer's own Win+S hotkeys can be turned off so the chord is Snippy's alone.
   const windows10 = Number.isFinite(status.windows_build) && status.windows_build < 22000;
@@ -343,27 +340,42 @@ function updateWindowsShortcuts() {
   elements.windowsOverlayButton.textContent = overlayAction;
   elements.windowsHotkeySwitch.checked = Boolean(status.windows_hotkey_off);
 
-  // Print Screen: an ordinary hotkey, unless Windows' own screen capture takes the key.
-  // `print_screen_by_windows` is true, false, or null when Windows does not say.
+  // Print Screen: works via the keyboard hook / ms-screenclip: links when Windows routes it to
+  // screen capture, or as an ordinary hotkey when Windows leaves it free.
   const windowsTakesPrintScreen = status.print_screen_by_windows;
   elements.printScreenNote.textContent = !printScreen
     ? 'Snip with the Print Screen key.'
-    : windowsTakesPrintScreen === true
-      ? 'Windows takes this key for its screen capture. In Keyboard settings, turn off "Use the Print Screen key to open screen capture".'
-      : !status.print_screen_taken
-        ? 'Another app holds Print Screen.'
-        : windowsTakesPrintScreen === null
-          ? 'Snippy holds Print Screen. If the key still opens the Snipping Tool, turn off "Use the Print Screen key to open screen capture" in Keyboard settings.'
-          : 'Snippy handles Print Screen.';
-  elements.keyboardSettingsButton.hidden = !(printScreen && windowsTakesPrintScreen !== false);
+    : linksReady
+      ? (status.print_screen_hooked
+        ? 'Snippy takes Print Screen before Windows does.'
+        : windowsTakesPrintScreen === true
+          ? 'Windows passes Print Screen to Snippy.'
+          : status.print_screen_taken
+            ? 'Snippy handles Print Screen.'
+            : 'Another app holds Print Screen.')
+      : status.print_screen_hooked
+        ? 'Snippy takes Print Screen while running. Set Snippy in Default apps below so Windows always opens Snippy.'
+        : windowsTakesPrintScreen === true
+          ? 'Set Snippy in Default apps below so Windows passes Print Screen to Snippy.'
+          : status.print_screen_taken
+            ? 'Snippy handles Print Screen. Set Snippy in Default apps below so Windows never opens the Snipping Tool.'
+            : 'Another app holds Print Screen. Set Snippy in Default apps below.';
+  elements.keyboardSettingsButton.hidden = !(
+    printScreen && !linksReady && !status.print_screen_hooked && !status.print_screen_taken
+    && windowsTakesPrintScreen === true
+  );
 
-  elements.defaultAppsRow.hidden = !(winShiftS && !winShiftSReady);
+  elements.defaultAppsRow.hidden = !(anyWindowsKey && !linksReady);
+  const shortcutLabel = winShiftS && printScreen
+    ? 'Win+Shift+S and Print Screen'
+    : winShiftS
+      ? 'Win+Shift+S'
+      : 'Print Screen';
   elements.defaultAppsNote.textContent = status.closed_handler
-    ? `Windows opens ${handler} for Win+Shift+S. Make Snippy the default app for it:`
-    : 'Make Snippy the default app for Win+Shift+S:';
-  renderDefaultAppsSteps(status.windows_build, status.links_to_set);
+    ? `Windows opens ${handler} for ${shortcutLabel}. Make Snippy the default app for both links:`
+    : `Make Snippy the default app for ${shortcutLabel}:`;
+  renderDefaultAppsSteps(status.windows_build);
 
-  const anyWindowsKey = winShiftS || printScreen;
   elements.windowsOnlySwitch.disabled = !anyWindowsKey;
   const ownHotkeysOff = anyWindowsKey && Boolean(behavior.windows_shortcuts_only);
   elements.hotkeysCard.classList.toggle('is-disabled', ownHotkeysOff);
@@ -519,6 +531,7 @@ function showSettingsView() {
   elements.captureView.hidden = true;
   elements.settingsView.hidden = false;
   document.getElementById('backButton').focus();
+  void refreshWindowsShortcutStatus();
 }
 
 async function runRecentCommand(command, item, successMessage, refresh = false) {

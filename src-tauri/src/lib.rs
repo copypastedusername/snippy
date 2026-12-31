@@ -478,8 +478,8 @@ pub fn run() {
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
             trace::step("event loop ended; Snippy exits");
-            // Unhook the Win10 keyboard hook immediately so teardown never stalls keystrokes.
-            let _ = keyhook::set_active(app, false);
+            // Unhook the keyboard hook immediately so teardown never stalls keystrokes.
+            let _ = keyhook::set_targets(app, keyhook::Targets::default());
             instances::closing();
         }
     });

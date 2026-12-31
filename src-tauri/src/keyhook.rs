@@ -21,7 +21,7 @@
 //! runs without elevation.
 
 use crate::winreg;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -34,7 +34,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer,
@@ -43,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const VK_S: u32 = b'S' as u32;
+const VK_PRINT_SCREEN: u32 = VK_SNAPSHOT.0 as u32;
 /// An unassigned key, pressed while Win is down so that releasing Win does not open Start
 /// (Explorer opens it when Win goes up with no other key in between). PowerToys uses the same key.
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xFF);
@@ -65,16 +66,43 @@ const S_SWALLOWED: u8 = 2;
 /// `KBDLLHOOKSTRUCT.time` of the last swallowed S event, used to expire a stuck `S_SWALLOWED`
 /// state if the key-up was missed (e.g. UAC, Win+L, or focus moving to an elevated window).
 static LAST_SWALLOWED_MS: AtomicU32 = AtomicU32::new(0);
+static PS_LAST_SWALLOWED_MS: AtomicU32 = AtomicU32::new(0);
 const SWALLOWED_EXPIRE_MS: u32 = 1000;
 
+/// Which Windows capture keys the worker thread intercepts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Targets {
+    pub win_shift_s: bool,
+    pub print_screen: bool,
+}
+
+impl Targets {
+    pub fn any(self) -> bool {
+        self.win_shift_s || self.print_screen
+    }
+
+    fn label(self) -> &'static str {
+        match (self.win_shift_s, self.print_screen) {
+            (true, true) => "Win+Shift+S and Print Screen",
+            (true, false) => "Win+Shift+S",
+            (false, true) => "Print Screen",
+            (false, false) => "none",
+        }
+    }
+}
+
 struct Worker {
+    targets: Targets,
     thread_id: u32,
     handle: JoinHandle<()>,
 }
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+static HOOK_WIN_SHIFT_S: AtomicBool = AtomicBool::new(false);
+static HOOK_PRINT_SCREEN: AtomicBool = AtomicBool::new(false);
 static S_STATE: AtomicU8 = AtomicU8::new(S_UP);
+static PS_STATE: AtomicU8 = AtomicU8::new(S_UP);
 
 /// What the hook thread hands to the dispatch thread.
 enum Note {
@@ -136,11 +164,18 @@ pub fn needed(build: Option<u32>) -> bool {
     crate::screenclip::before_windows_11(build)
 }
 
-/// Whether Snippy is taking Win+Shift+S (its thread is running).
-pub fn is_active() -> bool {
+/// Whether Snippy is taking Win+Shift+S (its thread is running with that target).
+pub fn is_win_shift_s_active() -> bool {
     lock_worker()
         .as_ref()
-        .is_some_and(|worker| !worker.handle.is_finished())
+        .is_some_and(|worker| worker.targets.win_shift_s && !worker.handle.is_finished())
+}
+
+/// Whether Snippy is taking Print Screen via the keyboard hook (its thread is running with that target).
+pub fn is_print_screen_active() -> bool {
+    lock_worker()
+        .as_ref()
+        .is_some_and(|worker| worker.targets.print_screen && !worker.handle.is_finished())
 }
 
 fn lock_worker() -> MutexGuard<'static, Option<Worker>> {
@@ -149,9 +184,9 @@ fn lock_worker() -> MutexGuard<'static, Option<Worker>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Starts or stops taking Win+Shift+S. Starting twice is harmless and a thread that ended is
-/// replaced. Stopping waits until the hook is gone, so a restart never runs two hooks at once.
-pub fn set_active(app: &tauri::AppHandle, active: bool) -> Result<(), String> {
+/// Starts, updates, or stops taking Windows capture keys. Keeping the same targets is a no-op;
+/// changing targets waits until the previous hook is gone, so two hooks never run at once.
+pub fn set_targets(app: &tauri::AppHandle, targets: Targets) -> Result<(), String> {
     let mut worker = lock_worker();
     if worker
         .as_ref()
@@ -160,23 +195,26 @@ pub fn set_active(app: &tauri::AppHandle, active: bool) -> Result<(), String> {
         if let Some(ended) = worker.take() {
             let _ = ended.handle.join();
         }
-        log::warn!("The Win+Shift+S thread had stopped");
+        HOOK_WIN_SHIFT_S.store(false, Ordering::Release);
+        HOOK_PRINT_SCREEN.store(false, Ordering::Release);
+        log::warn!("The keyboard hook thread had stopped");
     }
-    match (active, worker.take()) {
-        (true, None) => {
-            let _ = APP.set(app.clone());
-            *worker = Some(start()?);
-            log::info!("Snippy takes Win+Shift+S from Windows");
+    if let Some(running) = worker.as_ref() {
+        if running.targets == targets {
+            return Ok(());
         }
-        (true, Some(running)) => *worker = Some(running),
-        (false, Some(stopping)) => {
-            if let Err((running, error)) = stop(stopping) {
-                // Still running: keep it, so no second hook can start beside it.
-                *worker = Some(running);
-                return Err(error);
-            }
+    }
+    if let Some(stopping) = worker.take() {
+        if let Err((running, error)) = stop(stopping) {
+            // Still running: keep it, so no second hook can start beside it.
+            *worker = Some(running);
+            return Err(error);
         }
-        (false, None) => {}
+    }
+    if targets.any() {
+        let _ = APP.set(app.clone());
+        *worker = Some(start(targets)?);
+        log::info!("Snippy takes {} from Windows", targets.label());
     }
     Ok(())
 }
@@ -190,28 +228,36 @@ fn stop(worker: Worker) -> Result<(), (Worker, String)> {
             let _ = worker.handle.join();
             Ok(())
         }
-        Err(error) => Err((
-            worker,
-            format!("Could not stop taking Win+Shift+S: {}", error.message()),
-        )),
+        Err(error) => {
+            let label = worker.targets.label();
+            Err((
+                worker,
+                format!("Could not stop taking {label}: {}", error.message()),
+            ))
+        }
     }
 }
 
-/// Starts the worker thread and waits until it holds the chord (hotkey or hook).
-fn start() -> Result<Worker, String> {
+/// Starts the worker thread and waits until it holds the requested keys (hotkey and/or hook).
+fn start(targets: Targets) -> Result<Worker, String> {
     start_dispatcher()?;
     let (sender, receiver) = channel();
+    let label = targets.label();
     let handle = std::thread::Builder::new()
         .name("win-shift-s".to_owned())
-        .spawn(move || run(&sender))
-        .map_err(|error| format!("Could not start taking Win+Shift+S: {error}"))?;
+        .spawn(move || run(targets, &sender))
+        .map_err(|error| format!("Could not start taking {label}: {error}"))?;
     let thread_id = receiver
         .recv()
-        .map_err(|_| "The Win+Shift+S thread stopped".to_owned())??;
-    Ok(Worker { thread_id, handle })
+        .map_err(|_| format!("The {label} thread stopped"))??;
+    Ok(Worker {
+        targets,
+        thread_id,
+        handle,
+    })
 }
 
-fn run(started: &Sender<Result<u32, String>>) {
+fn run(targets: Targets, started: &Sender<Result<u32, String>>) {
     let mut message = MSG::default();
     // SAFETY: these calls have no preconditions. Peeking creates the thread's message queue, so
     // messages posted once `started` is answered are kept. Windows removes a hook that answers
@@ -222,40 +268,57 @@ fn run(started: &Sender<Result<u32, String>>) {
         GetCurrentThreadId()
     };
     S_STATE.store(S_UP, Ordering::Release);
-    let mut hotkey = claim_hotkey();
+    PS_STATE.store(S_UP, Ordering::Release);
+    let mut hotkey = targets.win_shift_s && claim_hotkey();
+    let need_hook = (targets.win_shift_s && !hotkey) || targets.print_screen;
+    HOOK_WIN_SHIFT_S.store(targets.win_shift_s && !hotkey, Ordering::Release);
+    HOOK_PRINT_SCREEN.store(targets.print_screen, Ordering::Release);
     let mut hook = None;
-    if !hotkey {
+    if need_hook {
         match install() {
             Ok(installed) => hook = Some(installed),
             Err(error) => {
+                HOOK_WIN_SHIFT_S.store(false, Ordering::Release);
+                HOOK_PRINT_SCREEN.store(false, Ordering::Release);
+                if hotkey {
+                    // SAFETY: `hotkey` was registered on this thread above.
+                    unsafe {
+                        let _ = UnregisterHotKey(None, HOTKEY_ID);
+                    }
+                }
                 let _ = started.send(Err(error));
                 return;
             }
         }
     }
-    note(Note::Text(
-        if hotkey {
-            "Win+Shift+S: Windows left it free; Snippy holds it as a hotkey"
-        } else {
-            "Win+Shift+S: Windows holds it; Snippy hooks the keyboard"
-        }
-        .to_owned(),
-    ));
+    if targets.win_shift_s {
+        note(Note::Text(
+            if hotkey {
+                "Win+Shift+S: Windows left it free; Snippy holds it as a hotkey"
+            } else {
+                "Win+Shift+S: Windows holds it; Snippy hooks the keyboard"
+            }
+            .to_owned(),
+        ));
+    }
+    if targets.print_screen {
+        note(Note::Text(
+            "Print Screen: Snippy hooks the keyboard".to_owned(),
+        ));
+    }
     let _ = started.send(Ok(thread));
-    // Only run the 2 s refresh timer while using the hook; once Win+Shift+S is held as an ordinary
-    // hotkey, there is no hook to refresh.
-    let mut timer = if hotkey {
-        0
-    } else {
+    // Only run the 2 s refresh timer while a keyboard hook is installed.
+    let mut timer = if need_hook {
         // SAFETY: a thread timer without a window posts WM_TIMER to this thread's queue.
         let id = unsafe { SetTimer(None, 0, REFRESH_MS, None) };
         if id == 0 {
             note(Note::Text(
-                "No timer for the Win+Shift+S hook; a hook Windows drops is not put back"
-                    .to_owned(),
+                "No timer for the keyboard hook; a hook Windows drops is not put back".to_owned(),
             ));
         }
         id
+    } else {
+        0
     };
     let mut last_refresh = now_ms();
 
@@ -264,7 +327,8 @@ fn run(started: &Sender<Result<u32, String>>) {
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
         if result == -1 {
             note(Note::Text(format!(
-                "The Win+Shift+S thread stopped: {}",
+                "The {} thread stopped: {}",
+                targets.label(),
                 windows::core::Error::from_win32().message()
             )));
             break;
@@ -281,13 +345,15 @@ fn run(started: &Sender<Result<u32, String>>) {
                 if late_ms >= LATE_REFRESH_MS {
                     note(Note::LateRefresh(late_ms));
                 }
-                if !hotkey && claim_hotkey() {
+                if targets.win_shift_s && !hotkey && claim_hotkey() {
                     hotkey = true;
+                    HOOK_WIN_SHIFT_S.store(false, Ordering::Release);
                     note(Note::Text(
                         "Win+Shift+S is free now; Snippy holds it as a hotkey".to_owned(),
                     ));
                 }
-                if hotkey {
+                let still_need_hook = (targets.win_shift_s && !hotkey) || targets.print_screen;
+                if !still_need_hook {
                     if let Some(unneeded) = hook.take() {
                         remove(unneeded);
                     }
@@ -303,6 +369,8 @@ fn run(started: &Sender<Result<u32, String>>) {
             _ => {}
         }
     }
+    HOOK_WIN_SHIFT_S.store(false, Ordering::Release);
+    HOOK_PRINT_SCREEN.store(false, Ordering::Release);
     // SAFETY: the timer and the hotkey belong to this thread and are released once.
     unsafe {
         if timer != 0 {
@@ -315,7 +383,10 @@ fn run(started: &Sender<Result<u32, String>>) {
     if let Some(hook) = hook {
         remove(hook);
     }
-    note(Note::Text("Snippy no longer takes Win+Shift+S".to_owned()));
+    note(Note::Text(format!(
+        "Snippy no longer takes {}",
+        targets.label()
+    )));
 }
 
 /// Milliseconds on the system tick clock.
@@ -348,10 +419,11 @@ fn refresh(hook: &mut Option<HHOOK>) {
 fn remove(hook: HHOOK) {
     // SAFETY: the hook was installed by this thread and is removed once.
     if let Err(error) = unsafe { UnhookWindowsHookEx(hook) } {
-        // Windows evicted the hook, so any S key-up while it was gone was missed.
+        // Windows evicted the hook, so any key-up while it was gone was missed.
         S_STATE.store(S_UP, Ordering::Release);
+        PS_STATE.store(S_UP, Ordering::Release);
         note(Note::Text(format!(
-            "Windows had already dropped the Win+Shift+S hook: {}",
+            "Windows had already dropped the keyboard hook: {}",
             error.message()
         )));
     }
@@ -461,6 +533,39 @@ fn decide(vk: u32, down: bool, ours: bool, held: Modifiers, s_state: &AtomicU8) 
     }
 }
 
+/// Decides what to do with a Print Screen event. Only bare Print Screen is taken so Alt+PrtScn
+/// and Win+PrtScn keep working as in Windows.
+fn decide_print_screen(
+    vk: u32,
+    down: bool,
+    ours: bool,
+    held: Modifiers,
+    ps_state: &AtomicU8,
+) -> Action {
+    if ours || vk != VK_PRINT_SCREEN {
+        return Action::PassOn;
+    }
+    if !down {
+        return if ps_state.swap(S_UP, Ordering::AcqRel) == S_SWALLOWED {
+            Action::Swallow
+        } else {
+            Action::PassOn
+        };
+    }
+    match ps_state.load(Ordering::Acquire) {
+        S_SWALLOWED => Action::Swallow,
+        S_PASSED => Action::PassOn,
+        _ if !held.win && !held.shift && !held.ctrl && !held.alt => {
+            ps_state.store(S_SWALLOWED, Ordering::Release);
+            Action::Snip
+        }
+        _ => {
+            ps_state.store(S_PASSED, Ordering::Release);
+            Action::PassOn
+        }
+    }
+}
+
 fn is_held(key: VIRTUAL_KEY) -> bool {
     // SAFETY: GetAsyncKeyState only reads the key state. The high bit is set while the key is down.
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
@@ -507,41 +612,81 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let message = wparam.0 as u32;
         let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let ours = event.dwExtraInfo == SNIPPY_INPUT;
-        let held = if event.vkCode == VK_S && down && !ours {
-            // Recover from a missed key-up (elevated focus, UAC, Win+L):
-            // - If `S_PASSED` but Windows reports S is currently up, the previous release was missed.
-            // - If `S_SWALLOWED` and it has been longer than any key-repeat interval, or Win+Shift
-            //   are no longer held, the swallowed release was missed.
-            let state = S_STATE.load(Ordering::Acquire);
-            let modifiers = held_modifiers();
-            if state == S_PASSED && !is_held(VIRTUAL_KEY(VK_S as u16)) {
-                S_STATE.store(S_UP, Ordering::Release);
-            } else if state == S_SWALLOWED {
-                let elapsed = event
-                    .time
-                    .wrapping_sub(LAST_SWALLOWED_MS.load(Ordering::Acquire));
-                if elapsed > SWALLOWED_EXPIRE_MS || !(modifiers.win && modifiers.shift) {
+        if event.vkCode == VK_S && HOOK_WIN_SHIFT_S.load(Ordering::Acquire) {
+            let held = if down && !ours {
+                // Recover from a missed key-up (elevated focus, UAC, Win+L):
+                // - If `S_PASSED` but Windows reports S is currently up, the previous release was missed.
+                // - If `S_SWALLOWED` and it has been longer than any key-repeat interval, or Win+Shift
+                //   are no longer held, the swallowed release was missed.
+                let state = S_STATE.load(Ordering::Acquire);
+                let modifiers = held_modifiers();
+                if state == S_PASSED && !is_held(VIRTUAL_KEY(VK_S as u16)) {
                     S_STATE.store(S_UP, Ordering::Release);
+                } else if state == S_SWALLOWED {
+                    let elapsed = event
+                        .time
+                        .wrapping_sub(LAST_SWALLOWED_MS.load(Ordering::Acquire));
+                    if elapsed > SWALLOWED_EXPIRE_MS || !(modifiers.win && modifiers.shift) {
+                        S_STATE.store(S_UP, Ordering::Release);
+                    }
                 }
-            }
-            modifiers
-        } else {
-            Modifiers::default()
-        };
-        let action = decide(event.vkCode, down, ours, held, &S_STATE);
-        match action {
-            Action::PassOn => {}
-            Action::Swallow => {
-                if down {
+                modifiers
+            } else {
+                Modifiers::default()
+            };
+            let action = decide(event.vkCode, down, ours, held, &S_STATE);
+            match action {
+                Action::PassOn => {}
+                Action::Swallow => {
+                    if down {
+                        LAST_SWALLOWED_MS.store(event.time, Ordering::Release);
+                    }
+                    return LRESULT(1);
+                }
+                Action::Snip => {
                     LAST_SWALLOWED_MS.store(event.time, Ordering::Release);
+                    mask_start_menu();
+                    note(Note::Snip);
+                    return LRESULT(1);
                 }
-                return LRESULT(1);
             }
-            Action::Snip => {
-                LAST_SWALLOWED_MS.store(event.time, Ordering::Release);
-                mask_start_menu();
-                note(Note::Snip);
-                return LRESULT(1);
+        } else if event.vkCode == VK_PRINT_SCREEN && HOOK_PRINT_SCREEN.load(Ordering::Acquire) {
+            let held = if down && !ours {
+                let state = PS_STATE.load(Ordering::Acquire);
+                let modifiers = held_modifiers();
+                if state == S_PASSED && !is_held(VK_SNAPSHOT) {
+                    PS_STATE.store(S_UP, Ordering::Release);
+                } else if state == S_SWALLOWED {
+                    let elapsed = event
+                        .time
+                        .wrapping_sub(PS_LAST_SWALLOWED_MS.load(Ordering::Acquire));
+                    if elapsed > SWALLOWED_EXPIRE_MS
+                        || modifiers.win
+                        || modifiers.shift
+                        || modifiers.ctrl
+                        || modifiers.alt
+                    {
+                        PS_STATE.store(S_UP, Ordering::Release);
+                    }
+                }
+                modifiers
+            } else {
+                Modifiers::default()
+            };
+            let action = decide_print_screen(event.vkCode, down, ours, held, &PS_STATE);
+            match action {
+                Action::PassOn => {}
+                Action::Swallow => {
+                    if down {
+                        PS_LAST_SWALLOWED_MS.store(event.time, Ordering::Release);
+                    }
+                    return LRESULT(1);
+                }
+                Action::Snip => {
+                    PS_LAST_SWALLOWED_MS.store(event.time, Ordering::Release);
+                    note(Note::Snip);
+                    return LRESULT(1);
+                }
             }
         }
     }
@@ -551,7 +696,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
 #[cfg(test)]
 mod tests {
-    use super::{decide, needed, with_letter, Action, Modifiers, S_UP, VK_S};
+    use super::{
+        decide, decide_print_screen, needed, with_letter, Action, Modifiers, S_UP, VK_PRINT_SCREEN,
+        VK_S,
+    };
     use std::sync::atomic::AtomicU8;
 
     const WIN_SHIFT: Modifiers = Modifiers {
@@ -659,5 +807,90 @@ mod tests {
         assert_eq!(with_letter("QsE", 'S', true), "QES");
         assert_eq!(with_letter("QSE", 'S', false), "QE");
         assert_eq!(with_letter("S", 'S', false), "");
+    }
+
+    #[test]
+    fn bare_print_screen_snips_once_and_swallows_repeats_and_release() {
+        let state = AtomicU8::new(S_UP);
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, true, false, NONE, &state),
+            Action::Snip
+        );
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, true, false, NONE, &state),
+            Action::Swallow
+        );
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, false, false, NONE, &state),
+            Action::Swallow
+        );
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, true, false, NONE, &state),
+            Action::Snip
+        );
+    }
+
+    #[test]
+    fn modified_or_injected_print_screen_passes_through() {
+        let state = AtomicU8::new(S_UP);
+        let alt = Modifiers {
+            alt: true,
+            ..NONE
+        };
+        let win = Modifiers {
+            win: true,
+            ..NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..NONE
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..NONE
+        };
+        for held in [alt, win, ctrl, shift] {
+            assert_eq!(
+                decide_print_screen(VK_PRINT_SCREEN, true, false, held, &state),
+                Action::PassOn
+            );
+            assert_eq!(
+                decide_print_screen(VK_PRINT_SCREEN, false, false, NONE, &state),
+                Action::PassOn
+            );
+        }
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, true, true, NONE, &state),
+            Action::PassOn
+        );
+        assert_eq!(
+            decide_print_screen(VK_S, true, false, NONE, &state),
+            Action::PassOn
+        );
+    }
+
+    #[test]
+    fn held_modified_print_screen_does_not_fire_when_modifier_is_released() {
+        let state = AtomicU8::new(S_UP);
+        let alt = Modifiers {
+            alt: true,
+            ..NONE
+        };
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, true, false, alt, &state),
+            Action::PassOn
+        );
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, true, false, NONE, &state),
+            Action::PassOn
+        );
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, false, false, NONE, &state),
+            Action::PassOn
+        );
+        assert_eq!(
+            decide_print_screen(VK_PRINT_SCREEN, true, false, NONE, &state),
+            Action::Snip
+        );
     }
 }

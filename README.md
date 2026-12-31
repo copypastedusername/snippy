@@ -127,21 +127,24 @@ pointer. While dragging a rectangle:
 
 Settings → Windows shortcuts:
 
-- **Win+Shift+S**: on Windows 11 the key opens the default screen-capture app. Snippy registers
-  as one; pick it once in Default apps (the settings page opens it and shows the steps). Windows 10
-  ignores that choice for this key, so there Snippy takes Win+Shift+S itself with a keyboard hook,
-  as PowerToys does; nothing to set up, and Win+S still opens Search. If the Snipping Tool still
-  opens now and then, turn on **Turn off Windows' own Win+Shift+S** and sign out and back in:
-  Windows then leaves the key to Snippy (Win+S Search turns off with it). Where the key is free, as
-  on some trimmed Windows builds, Snippy takes it directly.
+- **Win+Shift+S**: Snippy registers for both `MS-SCREENCLIP` and `MS-SCREENSKETCH` links on Windows
+  10 and Windows 11; pick Snippy as the default app for both in Windows Default apps (the settings
+  page opens it and shows the steps). While Snippy is running, it also intercepts `Win+Shift+S`
+  directly with a keyboard hook (or an ordinary hotkey when Windows leaves it free) so capture
+  starts immediately without waiting for Windows' helper launch, and `Win+S` still opens Search.
+  The default links ensure Windows never opens the Snipping Tool instead, including when Snippy is
+  closed or behind an elevated window. On Windows 10, if the Snipping Tool still opens now and
+  then, turn on **Turn off Windows' own Win+Shift+S** and sign out and back in: Windows then leaves
+  the key to Snippy (`Win+S` Search turns off with it).
 - **Windows' own snipping overlay (Windows 10)**: in the rare case Windows still opens its
   overlay on top of Snippy's, **Turn off** in Settings switches it off (administrator rights are
   asked for once) and **Restore** brings it back. Snippy renames only Windows' overlay program and
   leaves its owner and permissions as Windows set them. A Windows update may bring it back; the
   settings page then says so.
-- **Print Screen**: if Windows' own "Use the Print Screen key to open screen capture" is on, turn it
-  off in Keyboard settings (the settings page links there). Alt+PrtScn and Win+PrtScn keep working
-  as in Windows.
+- **Print Screen**: works with Windows 11's "Use the Print Screen key to open screen capture"
+  either **on** (no need to turn it off; Snippy intercepts bare Print Screen while running and
+  Windows passes it via the default links) or **off** (handled directly as a hotkey or hook).
+  `Alt+PrtScn` and `Win+PrtScn` keep working as in Windows.
 - **Use only these keys** turns off Snippy's own hotkeys.
 
 ### Editor
@@ -332,8 +335,9 @@ every file from `icon.png` and replaces them with scaled-down copies (it also wr
 
 ## Support
 
-Snippy is a free, open-source personal project. If it saves you time, you can support the author and
-[Buy me a coffee on Ko-fi](https://ko-fi.com/copypastedusername).
+Snippy is a free, open-source personal project. If it saves you time, you can support the author:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/copypastedusername)
 
 ## Fonts
 

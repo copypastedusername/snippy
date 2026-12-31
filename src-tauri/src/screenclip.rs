@@ -3,14 +3,17 @@
 //! Windows 11 answers Win+Shift+S (and Print Screen, when "Use the Print Screen key to open
 //! screen capture" is on) by opening an `ms-screenclip:` link. Windows 10 opens the link only for
 //! Print Screen; for Win+Shift+S it starts its own clipping, which `keyhook.rs` takes instead.
-//! Snippy registers itself, per user and without elevation, as an application that can open
-//! `ms-screenclip:` and `ms-screensketch:` (Snip & Sketch's link). Windows protects the user's
-//! choice of default handler, so the user picks Snippy once: in the "choose an app" prompt (with
-//! "Always") or under Settings > Default apps. The launch arrives as
-//! `snippy.exe --screenclip "<link>"` and starts a snip in the default capture mode.
+//! Snippy registers itself, per user and without elevation, as an application that can open both
+//! `ms-screenclip:` and `ms-screensketch:` (Snip & Sketch's link). Both links are required on
+//! Windows 10 and Windows 11. Windows protects the user's choice of default handler, so the user
+//! picks Snippy once: in the "choose an app" prompt (with "Always") or under Settings > Default
+//! apps. The launch arrives as `snippy.exe --screenclip "<link>"` and starts a snip in the default
+//! capture mode.
 //!
-//! Where Windows leaves a key unclaimed (trimmed builds, the Print Screen option turned off, which
-//! is the Windows 10 default), `shortcuts.rs` registers it directly instead.
+//! While Snippy is running, `keyhook.rs` also intercepts Win+Shift+S and (when Windows routes it
+//! to screen capture or a direct hotkey cannot be claimed) bare Print Screen directly so capture
+//! starts immediately without waiting for the helper launch. Where Windows leaves Print Screen
+//! unclaimed, `shortcuts.rs` registers it directly instead.
 
 use crate::winreg;
 use std::path::Path;
@@ -87,12 +90,16 @@ pub fn before_windows_11(build: Option<u32>) -> bool {
 }
 
 /// The links that should open Snippy on this Windows build.
-pub fn required_schemes(build: Option<u32>) -> &'static [&'static str] {
-    if before_windows_11(build) {
-        &SCHEMES
-    } else {
-        &SCHEMES[..1]
+pub fn required_schemes(_build: Option<u32>) -> &'static [&'static str] {
+    &SCHEMES
+}
+
+fn parse_handler(prog_id: &str, friendly_name: Option<String>) -> Option<(String, bool)> {
+    if prog_id.trim().is_empty() || prog_id.eq_ignore_ascii_case("Undecided") {
+        return None;
     }
+    let name = friendly_name.unwrap_or_else(|| prog_id.to_owned());
+    Some((name, prog_id.eq_ignore_ascii_case(PROG_ID)))
 }
 
 /// The app Windows opens for `scheme` links, and whether that is Snippy. `None` when no app is
@@ -135,8 +142,8 @@ pub fn current_handler(scheme: &str) -> Option<(String, bool)> {
         })
     };
     let prog_id = query(ASSOCSTR_PROGID)?;
-    let name = query(ASSOCSTR_FRIENDLYAPPNAME).unwrap_or_else(|| prog_id.clone());
-    Some((name, prog_id.eq_ignore_ascii_case(PROG_ID)))
+    let name = query(ASSOCSTR_FRIENDLYAPPNAME);
+    parse_handler(&prog_id, name)
 }
 
 /// Registers (or refreshes, after the portable exe moved) Snippy as a handler of both links.
@@ -190,16 +197,41 @@ fn notify_shell() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_screenclip_launch, print_screen_routed, required_schemes};
+    use super::{is_screenclip_launch, parse_handler, print_screen_routed, required_schemes};
 
     #[test]
-    fn windows_10_needs_both_links_and_windows_11_only_screenclip() {
+    fn both_links_are_required_on_all_windows_builds() {
         assert_eq!(
             required_schemes(Some(19045)),
             ["ms-screenclip", "ms-screensketch"]
         );
-        assert_eq!(required_schemes(Some(22631)), ["ms-screenclip"]);
-        assert_eq!(required_schemes(None), ["ms-screenclip"]);
+        assert_eq!(
+            required_schemes(Some(22631)),
+            ["ms-screenclip", "ms-screensketch"]
+        );
+        assert_eq!(required_schemes(None), ["ms-screenclip", "ms-screensketch"]);
+    }
+
+    #[test]
+    fn parse_handler_treats_undecided_and_empty_as_unset() {
+        assert_eq!(parse_handler("", Some("Pick an app".to_owned())), None);
+        assert_eq!(parse_handler("   ", None), None);
+        assert_eq!(
+            parse_handler("Undecided", Some("Pick an app".to_owned())),
+            None
+        );
+        assert_eq!(
+            parse_handler("Snippy.ScreenClip", Some("Snippy".to_owned())),
+            Some(("Snippy".to_owned(), true))
+        );
+        assert_eq!(
+            parse_handler("AppXfeq5vwnakrw6cy02kzhq8ekhhsremh62", Some("Snipping Tool".to_owned())),
+            Some(("Snipping Tool".to_owned(), false))
+        );
+        assert_eq!(
+            parse_handler("AppXOther", None),
+            Some(("AppXOther".to_owned(), false))
+        );
     }
 
     #[test]
