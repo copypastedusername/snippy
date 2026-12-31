@@ -1,10 +1,11 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::webview::PageLoadEvent;
 use tauri::window::Color;
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
@@ -16,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsWindowVisible,
+    FindWindowW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsWindowVisible,
     SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -45,6 +46,26 @@ pub const BACKGROUND: Color = Color(0x20, 0x20, 0x20, 0xff);
 pub const NATIVE_THEME: Option<tauri::Theme> = Some(tauri::Theme::Dark);
 /// The main page reports its first render through `main_ready`; this is the latest it may take.
 const MAIN_READY_TIMEOUT: Duration = Duration::from_secs(3);
+const SHELL_WAIT_LIMIT: Duration = Duration::from_secs(20);
+const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SHELL_SETTLE_DELAY: Duration = Duration::from_millis(750);
+const WEBVIEW_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+];
+const FLYOUT_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(500), Duration::from_millis(1500)];
+const TRANSIENT_WEBVIEW_HRESULTS: [&str; 6] = [
+    "0x80070490", // ERROR_NOT_FOUND: elevated WebView2 vs Explorer/Shell race at logon
+    "0x80070005", // E_ACCESSDENIED: transient WebView2 profile lock
+    "0x80070020", // ERROR_SHARING_VIOLATION: profile/runtime file lock
+    "0x800706ba", // RPC_S_SERVER_UNAVAILABLE during early logon
+    "0x800706be", // RPC_S_CALL_FAILED during early logon
+    "0x8007139f", // ERROR_INVALID_STATE while DWM/WebView2 is still starting
+];
 
 /// Set while a startup show of the main window waits for the page's first render.
 static MAIN_PENDING: AtomicBool = AtomicBool::new(false);
@@ -95,6 +116,95 @@ where
         .map_err(|_| format!("Timed out waiting for {what}"))
 }
 
+fn desktop_shell_ready() -> bool {
+    // SAFETY: `FindWindowW` only queries whether the taskbar window exists.
+    matches!(
+        unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) },
+        Ok(hwnd) if !hwnd.is_invalid()
+    )
+}
+
+/// During passwordless auto-logon, Task Scheduler can start an elevated Snippy before
+/// `explorer.exe` finishes registering the desktop shell. Wait only when `Shell_TrayWnd` is
+/// missing so normal launches pay 0 ms.
+pub fn wait_for_desktop_shell() {
+    if desktop_shell_ready() {
+        return;
+    }
+    crate::trace::step("waiting for Windows desktop shell (Shell_TrayWnd)");
+    log::info!("Waiting for Windows desktop shell before creating tray and WebView2 windows");
+    let deadline = Instant::now() + SHELL_WAIT_LIMIT;
+    while Instant::now() < deadline {
+        std::thread::sleep(SHELL_POLL_INTERVAL);
+        if desktop_shell_ready() {
+            std::thread::sleep(SHELL_SETTLE_DELAY);
+            crate::trace::step("Windows desktop shell is ready");
+            return;
+        }
+    }
+    crate::trace::step("Windows desktop shell did not appear within 20 s; continuing");
+    log::warn!("Windows desktop shell (Shell_TrayWnd) did not appear within 20 s; continuing");
+}
+
+fn is_transient_webview_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    TRANSIENT_WEBVIEW_HRESULTS
+        .iter()
+        .any(|code| lower.contains(code))
+}
+
+fn retry_with_delays<T, F, S>(
+    delays: &[Duration],
+    is_retryable: impl Fn(&str) -> bool,
+    mut attempt: F,
+    mut sleep: S,
+) -> Result<T, String>
+where
+    F: FnMut(usize) -> Result<T, String>,
+    S: FnMut(Duration, usize, &str),
+{
+    let mut index = 0_usize;
+    loop {
+        match attempt(index) {
+            Ok(value) => return Ok(value),
+            Err(error) if index < delays.len() && is_retryable(&error) => {
+                let delay = delays[index];
+                index += 1;
+                sleep(delay, index, &error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn build_window_with_retry<F>(
+    label: &str,
+    delays: &[Duration],
+    mut build: F,
+) -> Result<tauri::WebviewWindow, String>
+where
+    F: FnMut() -> Result<tauri::WebviewWindow, String>,
+{
+    retry_with_delays(
+        delays,
+        is_transient_webview_error,
+        |_| build(),
+        |delay, retry, error| {
+            crate::trace::step(&format!(
+                "creating {label} window hit transient WebView2 error; retry {retry}/{} in {} ms",
+                delays.len(),
+                delay.as_millis()
+            ));
+            log::warn!(
+                "Creating {label} window failed (retry {retry}/{} in {} ms): {error}",
+                delays.len(),
+                delay.as_millis()
+            );
+            std::thread::sleep(delay);
+        },
+    )
+}
+
 pub fn create_windows(app: &tauri::App) -> Result<(), String> {
     // SAFETY: `GetCurrentThreadId` has no preconditions; `setup` always runs on the UI thread.
     MAIN_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
@@ -106,33 +216,35 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
     // Windows 10 only gives it a shadow with a 1 px frame in the accent colour, partly hidden
     // under the page, so the main window has no shadow there.
     let windows_11 = crate::screenclip::windows_build().is_some_and(|build| build >= 22000);
-    let main = tauri::WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
-        .title("Snippy")
-        .theme(NATIVE_THEME)
-        .background_color(BACKGROUND)
-        .inner_size(560.0, 460.0)
-        // The page draws its own title bar (ui/index.html); a fixed, non-maximizable window keeps
-        // that layout exact. The shadow restores the Windows 11 rounded corners.
-        .decorations(false)
-        .shadow(windows_11)
-        .resizable(false)
-        .maximizable(false)
-        .center()
-        .visible(false)
-        .data_directory(profile.clone())
-        // When WebView2 starts and finishes loading the page, for the startup trace.
-        .on_page_load(|_, payload| {
-            crate::trace::step(&format!("main page load: {:?}", payload.event()));
-        })
-        .build()
-        .map_err(|error| format!("Failed to create the main window: {error}"))?;
+    let main = build_window_with_retry(MAIN, &WEBVIEW_RETRY_DELAYS, || {
+        tauri::WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
+            .title("Snippy")
+            .theme(NATIVE_THEME)
+            .background_color(BACKGROUND)
+            .inner_size(560.0, 460.0)
+            // The page draws its own title bar (ui/index.html); a fixed, non-maximizable window keeps
+            // that layout exact. The shadow restores the Windows 11 rounded corners.
+            .decorations(false)
+            .shadow(windows_11)
+            .resizable(false)
+            .maximizable(false)
+            .center()
+            .visible(false)
+            .data_directory(profile.clone())
+            // When WebView2 starts and finishes loading the page, for the startup trace.
+            .on_page_load(|_, payload| {
+                crate::trace::step(&format!("main page load: {:?}", payload.event()));
+            })
+            .build()
+            .map_err(|error| format!("Failed to create the main window: {error}"))
+    })?;
     if windows_11 {
         remove_border(&main);
     }
     // Reopen on the screen it was last on (centred when that screen is gone).
     crate::placement::restore(&main);
 
-    let overlay =
+    let overlay = build_window_with_retry(OVERLAY, &WEBVIEW_RETRY_DELAYS, || {
         tauri::WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("overlay.html".into()))
             .title("Snippy Overlay")
             .inner_size(1.0, 1.0)
@@ -164,24 +276,27 @@ pub fn create_windows(app: &tauri::App) -> Result<(), String> {
                 }
             })
             .build()
-            .map_err(|error| format!("Failed to create the overlay window: {error}"))?;
+            .map_err(|error| format!("Failed to create the overlay window: {error}"))
+    })?;
     disable_transitions(&overlay);
 
-    match tauri::WebviewWindowBuilder::new(app, FLYOUT, WebviewUrl::App("flyout.html".into()))
-        .title("Snippy Capture")
-        .inner_size(FLYOUT_SIZE.0 as f64, FLYOUT_SIZE.1 as f64)
-        .transparent(true)
-        .decorations(false)
-        .resizable(false)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .visible(false)
-        .focused(false)
-        .data_directory(profile)
-        .initialization_script(DISABLE_CONTEXT_MENU)
-        .build()
-    {
+    match build_window_with_retry(FLYOUT, &FLYOUT_RETRY_DELAYS, || {
+        tauri::WebviewWindowBuilder::new(app, FLYOUT, WebviewUrl::App("flyout.html".into()))
+            .title("Snippy Capture")
+            .inner_size(FLYOUT_SIZE.0 as f64, FLYOUT_SIZE.1 as f64)
+            .transparent(true)
+            .decorations(false)
+            .resizable(false)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .focused(false)
+            .data_directory(profile.clone())
+            .initialization_script(DISABLE_CONTEXT_MENU)
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
         Ok(flyout) => disable_transitions(&flyout),
         Err(error) => log::warn!("Flyout window is unavailable: {error}"),
     }
@@ -959,4 +1074,71 @@ pub fn show_main(app: &tauri::AppHandle) -> Result<(), String> {
         }
     })
     .map_err(|error| format!("Failed to schedule main window reveal: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_webview_error_matches_logon_hresults_and_ignores_permanent_errors() {
+        let crash = r#"Failed to create the main window: runtime error: failed to create webview: WebView2 error: WindowsError(Error { code: HRESULT(0x80070490), message: "Элемент не найден." })"#;
+        assert!(is_transient_webview_error(crash));
+        assert!(is_transient_webview_error("HRESULT(0X80070490)"));
+        assert!(is_transient_webview_error("HRESULT(0x80070005)"));
+        assert!(is_transient_webview_error("HRESULT(0x80070020)"));
+        assert!(is_transient_webview_error("HRESULT(0x800706BA)"));
+        assert!(is_transient_webview_error("HRESULT(0x800706be)"));
+        assert!(is_transient_webview_error("HRESULT(0x8007139F)"));
+
+        assert!(!is_transient_webview_error("WindowLabelAlreadyExists"));
+        assert!(!is_transient_webview_error("HRESULT(0x80070002)"));
+    }
+
+    #[test]
+    fn retry_with_delays_recovers_from_transient_errors_and_stops_immediately_on_fatal_ones() {
+        let delays = [Duration::from_millis(10), Duration::from_millis(20)];
+
+        let mut slept = Vec::new();
+        let recovered = retry_with_delays(
+            &delays,
+            is_transient_webview_error,
+            |attempt| {
+                if attempt < 2 {
+                    Err("HRESULT(0x80070490)".to_owned())
+                } else {
+                    Ok("ready")
+                }
+            },
+            |delay, retry, _| slept.push((retry, delay)),
+        );
+        assert_eq!(recovered, Ok("ready"));
+        assert_eq!(
+            slept,
+            vec![(1, Duration::from_millis(10)), (2, Duration::from_millis(20))]
+        );
+
+        let mut fatal_slept = 0_usize;
+        let fatal: Result<(), String> = retry_with_delays(
+            &delays,
+            is_transient_webview_error,
+            |_| Err("WindowLabelAlreadyExists".to_owned()),
+            |_, _, _| fatal_slept += 1,
+        );
+        assert_eq!(fatal, Err("WindowLabelAlreadyExists".to_owned()));
+        assert_eq!(fatal_slept, 0);
+
+        let mut attempts = 0_usize;
+        let exhausted: Result<(), String> = retry_with_delays(
+            &delays,
+            is_transient_webview_error,
+            |attempt| {
+                attempts += 1;
+                Err(format!("HRESULT(0x80070490) #{attempt}"))
+            },
+            |_, _, _| {},
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(exhausted, Err("HRESULT(0x80070490) #2".to_owned()));
+    }
 }

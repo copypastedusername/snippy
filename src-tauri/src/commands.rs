@@ -434,6 +434,21 @@ pub async fn scan_capture(
     .await
 }
 
+/// Quick action on a recent snip: opens it in Google Lens via the loopback browser handoff.
+#[tauri::command]
+pub async fn lens_capture(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let directory = app.state::<AppState>().config()?.output.directory;
+    blocking("Web Search", move || {
+        let path = storage::resolve_capture(std::path::Path::new(&path), &directory)?;
+        let image = image::open(&path)
+            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?
+            .into_rgba8();
+        let url = crate::lens::start_handoff(&image)?;
+        storage::open_url(&url)
+    })
+    .await
+}
+
 /// The QR codes in the picture the editor shows (raw PNG body), for its Text view.
 #[tauri::command]
 pub async fn editor_qr(request: tauri::ipc::Request<'_>) -> Result<Vec<String>, String> {
@@ -518,6 +533,22 @@ pub async fn finish_scan(
     capture::finish_text(app, session, move |session| {
         let area = imageops::crop(&session.frame.rgba, x, y, width, height)?;
         crate::scan::read_area(&area)
+    })
+    .await
+}
+
+/// P in the overlay: uploads the selected area to Google Lens and opens the results in the browser.
+#[tauri::command]
+pub async fn finish_lens(
+    app: tauri::AppHandle,
+    session: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<String, String> {
+    capture::finish_lens(app, session, move |session| {
+        imageops::crop(&session.frame.rgba, x, y, width, height)
     })
     .await
 }

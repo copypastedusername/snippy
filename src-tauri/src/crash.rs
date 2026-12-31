@@ -70,6 +70,7 @@ pub fn report(problem: &str) -> bool {
     if REPORTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return false;
     }
+    STARTED.store(true, Ordering::Release);
     crate::trace::try_step(&format!("FAILED: {problem}"));
     let text = format!("{problem}\n\n{}", environment());
     let saved = append(&text);

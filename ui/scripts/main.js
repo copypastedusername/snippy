@@ -536,6 +536,13 @@ async function scanRecent(item, kind) {
   showSuccess(`${result.title}: ${result.detail}`);
 }
 
+async function searchRecent(item) {
+  setStatus('Opening Google Lens…', 'loading');
+  const result = await call('lens_capture', { path: item.path });
+  if (result === INVOKE_FAILED) return;
+  showSuccess('Opened in Google Lens');
+}
+
 async function copyRecentPath(path) {
   try {
     if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable.');
@@ -558,6 +565,7 @@ function recentContextMenuItems(item) {
     { heading: 'Quick actions' },
     { label: 'Scan QR code', icon: 'qr-scan', run: () => scanRecent(item, 'qr') },
     { label: 'Scan for text', icon: 'text-scan', run: () => scanRecent(item, 'text') },
+    { label: 'Web Search', icon: 'globe', run: () => searchRecent(item) },
     { label: 'Delete', icon: 'delete', danger: true, run: () => runRecentCommand('delete_capture', item, `Moved ${name} to the Recycle Bin`, true) },
   ];
 }
@@ -1012,6 +1020,7 @@ async function setupEventListeners() {
       else showSuccess('Capture finished');
     }),
     listenEvent('capture-failed', (event) => setStatus(errorMessage(event.payload), 'error')),
+    listenEvent('lens-opened', () => showSuccess('Opened in Google Lens')),
     listenEvent('recents-changed', () => { void refreshRecents(); }),
     // The pop-up closes by itself; Settings keeps the offer until it is installed.
     listenEvent('update-available', (event) => {

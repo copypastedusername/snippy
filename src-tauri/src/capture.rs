@@ -484,6 +484,63 @@ where
     outcome
 }
 
+/// Ends the open session by uploading the selected area to Google Lens and opening the returned
+/// results URL in the default browser. Nothing is saved or copied.
+pub async fn finish_lens<F>(
+    app: tauri::AppHandle,
+    session_id: u64,
+    select: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&CaptureSession) -> Result<RgbaImage, String> + Send + 'static,
+{
+    let Some(session) = take_session(&app, session_id)? else {
+        return Err(STALE_SNIP.to_owned());
+    };
+    if let Err(error) = overlay::hide_overlay(&app) {
+        if is_current(session_id) {
+            fail(&app, error.clone());
+        }
+        return Err(error);
+    }
+    if let Ok(config) = app.state::<AppState>().config() {
+        crate::sound::play(config.capture.sound);
+    }
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let image = select(&session)?;
+        drop(session);
+        if !is_current(session_id) {
+            return Err(STALE_SNIP.to_owned());
+        }
+        let url = crate::lens::start_handoff(&image)?;
+        if !is_current(session_id) {
+            return Err(STALE_SNIP.to_owned());
+        }
+        storage::open_url(&url)?;
+        Ok(url)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("Capture worker failed: {error}")));
+
+    match &outcome {
+        Ok(url) => {
+            if !is_current(session_id) {
+                return Err(STALE_SNIP.to_owned());
+            }
+            reset(&app);
+            if let Err(error) = app.emit("lens-opened", url) {
+                log::warn!("Could not report Google Lens search: {error}");
+            }
+        }
+        Err(error) => {
+            if is_current(session_id) {
+                fail(&app, error.clone());
+            }
+        }
+    }
+    outcome
+}
+
 pub fn crop_window(session: &CaptureSession, window_id: u64) -> Result<RgbaImage, String> {
     let window = session
         .windows

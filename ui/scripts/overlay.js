@@ -9,6 +9,8 @@ const frameContext = frameCanvas.getContext('2d', { alpha: false });
 const canvas = document.getElementById('overlayCanvas');
 const context = canvas.getContext('2d');
 const toolbar = document.getElementById('toolbar');
+const drawToggle = document.getElementById('drawToggle');
+const lensToggle = document.getElementById('lensToggle');
 const closeButton = document.getElementById('closeButton');
 const modeButtons = [...document.querySelectorAll('.tool-button[data-mode]')];
 
@@ -120,6 +122,7 @@ const state = {
   altHeld: false,
   altHover: null,
   showMagnifier: true,
+  lensMode: false,
   inFlight: false,
   animationFrame: 0,
   refreshSequence: 0,
@@ -1094,6 +1097,25 @@ function simplifyFreeform(points) {
   return simplified;
 }
 
+function setLensMode(value) {
+  state.lensMode = Boolean(value);
+  lensToggle.setAttribute('aria-pressed', String(state.lensMode));
+  document.body.dataset.lens = state.lensMode ? 'on' : 'off';
+}
+
+function finishLens(rectangle) {
+  const safe = sanitizeRectangle(rectangle);
+  if (!safe || safe.width < 3 || safe.height < 3) {
+    cancelSnip();
+    return;
+  }
+  releasePointer(state.dragPointerId);
+  state.dragPointerId = null;
+  state.dragStart = null;
+  state.pendingDragEnd = null;
+  void finishCapture('finish_lens', safe);
+}
+
 function finishFreeform(points) {
   const simplified = simplifyFreeform(points);
   const bounds = simplified.length > 0 ? freeformBounds(simplified) : null;
@@ -1107,12 +1129,17 @@ function finishFreeform(points) {
     return;
   }
 
+  if (state.lensMode) {
+    finishLens(bounds);
+    return;
+  }
+
   void finishCapture('finish_freeform', {
     points: simplified.map((point) => [point.x, point.y]),
   });
 }
 
-/** The area T reads: the selection, the window or screen under the pointer. */
+/** The area T (scan) or P (Google Lens) reads: the selection, or the window/screen under the pointer. */
 function scanArea() {
   if (state.mode === 'rectangle') {
     const rectangle = state.altHover && (!state.rectangle || dragIsClick()) ? state.altHover : state.rectangle;
@@ -1125,11 +1152,20 @@ function scanArea() {
   return state.hoveredMonitor;
 }
 
+function flushPendingDrag() {
+  if (state.mode === 'rectangle' && state.dragStart && state.pendingDragEnd) {
+    state.rectangle = dragRectangle(state.pendingDragEnd);
+    state.pendingDragEnd = null;
+  }
+}
+
 function finishHoveredTarget() {
   if (state.mode === 'window' && state.hoveredWindow) {
-    void finishCapture('finish_window', { windowId: state.hoveredWindow.id });
+    if (state.lensMode) finishLens(state.hoveredWindow);
+    else void finishCapture('finish_window', { windowId: state.hoveredWindow.id });
   } else if (state.mode === 'fullscreen' && state.hoveredMonitor) {
-    void finishCapture('finish_monitor', { monitorIndex: state.hoveredMonitor.index });
+    if (state.lensMode) finishLens(state.hoveredMonitor);
+    else void finishCapture('finish_monitor', { monitorIndex: state.hoveredMonitor.index });
   }
 }
 
@@ -1238,7 +1274,8 @@ canvas.addEventListener('pointerup', (event) => {
       state.altHover = null;
       const safe = sanitizeRectangle({ x: region.x, y: region.y, width: region.width, height: region.height });
       state.rectangle = safe;
-      if (!OverlayDraw.begin(safe)) finishRectangle(safe);
+      if (state.lensMode) finishLens(safe);
+      else if (!OverlayDraw.begin(safe)) finishRectangle(safe);
     } else if (state.mode === 'rectangle' && state.dragStart) {
       state.dragKeys = { alt: event.altKey, shift: event.shiftKey };
       state.rectangle = dragRectangle(state.pointerEdge);
@@ -1247,8 +1284,9 @@ canvas.addEventListener('pointerup', (event) => {
       state.dragInfo = null;
       const safe = sanitizeRectangle(state.rectangle);
       state.rectangle = safe;
-      // With Draw on, the selection stays open for marks; otherwise it is kept right away.
-      if (!OverlayDraw.begin(safe)) finishRectangle(safe);
+      // With Web Search on, send the area straight to Google Lens; with Draw on, keep it open for marks.
+      if (state.lensMode) finishLens(safe);
+      else if (!OverlayDraw.begin(safe)) finishRectangle(safe);
     } else if (state.mode === 'freeform') {
       const previous = state.freeformPoints[state.freeformPoints.length - 1];
       if (!previous || previous.x !== state.pointerEdge.x || previous.y !== state.pointerEdge.y) {
@@ -1387,7 +1425,7 @@ document.addEventListener('keydown', (event) => {
 
   if (modeKey === 'KeyD') {
     event.preventDefault();
-    document.getElementById('drawToggle').click();
+    drawToggle.click();
     return;
   }
 
@@ -1399,12 +1437,32 @@ document.addEventListener('keydown', (event) => {
   }
   if (modeKey === 'KeyT') {
     event.preventDefault();
+    flushPendingDrag();
     const area = scanArea() && sanitizeRectangle(scanArea());
     if (area && area.width > 0 && area.height > 0) {
       releasePointer(state.dragPointerId);
       state.dragPointerId = null;
       state.dragStart = null;
+      state.pendingDragEnd = null;
       void finishCapture('finish_scan', area);
+    }
+    return;
+  }
+
+  // P uploads the area to Google Lens if one is active, or toggles Web Search mode before selecting.
+  if (!event.ctrlKey && !event.metaKey && event.code === 'KeyP') {
+    event.preventDefault();
+    flushPendingDrag();
+    const rawArea = scanArea();
+    const area = rawArea && sanitizeRectangle(rawArea);
+    if (area && area.width > 0 && area.height > 0) {
+      releasePointer(state.dragPointerId);
+      state.dragPointerId = null;
+      state.dragStart = null;
+      state.pendingDragEnd = null;
+      void finishCapture('finish_lens', area);
+    } else {
+      setLensMode(!state.lensMode);
     }
     return;
   }
@@ -1430,7 +1488,8 @@ document.addEventListener('keydown', (event) => {
       releasePointer(state.dragPointerId);
       state.dragPointerId = null;
       state.dragStart = null;
-      finishRectangle(state.rectangle);
+      if (state.lensMode) finishLens(state.rectangle);
+      else finishRectangle(state.rectangle);
     } else if (state.mode === 'freeform' && state.freeformPoints.length > 0) {
       releasePointer(state.dragPointerId);
       state.dragPointerId = null;
@@ -1447,6 +1506,26 @@ for (const button of modeButtons) {
     setMode(button.dataset.mode);
   });
 }
+
+// Clicking Draw while Web Search is active switches back to Draw without turning a saved Draw off.
+drawToggle.addEventListener('click', (event) => {
+  if (!state.lensMode) return;
+  setLensMode(false);
+  if (drawToggle.getAttribute('aria-pressed') === 'true') {
+    event.stopImmediatePropagation();
+    if (event.detail > 0) drawToggle.blur();
+  }
+}, true);
+
+lensToggle.addEventListener('click', () => {
+  if (state.inFlight) return;
+  flushPendingDrag();
+  if (state.mode === 'rectangle' && state.rectangle && state.rectangle.width >= 3 && state.rectangle.height >= 3) {
+    finishLens(state.rectangle);
+    return;
+  }
+  setLensMode(!state.lensMode);
+});
 
 closeButton.addEventListener('click', cancelSnip);
 
@@ -1493,6 +1572,7 @@ function releaseFrame() {
     state.animationFrame = 0;
   }
   toolbar.classList.remove('is-held');
+  setLensMode(false);
   dropFocus();
   clearSelection();
   releasePointer(state.drawPointerId);

@@ -7,6 +7,7 @@ A portable screenshot tool for Windows 10 and 11: one `snippy.exe`, no installer
 - Draw before you keep it: pen, marker, arrows, boxes, text and pixelate right on the selection
 - Read text and QR codes: press `T` and the text in the area goes to the clipboard; the editor and
   a recent snip's right-click menu (Quick actions) read them too
+- Google Lens Web Search: click **Web Search** or press `P` in the overlay, or use **Quick actions → Web Search** on any recent snip
 - Colour picker: press `C` to copy the colour under the pointer as hex, with RGB and HSL shown
 - Can take over **Win+Shift+S** and **Print Screen** from the built-in Snipping Tool
 - Saves PNG or JPEG, copies to the clipboard, keeps a list of recent snips
@@ -30,29 +31,36 @@ A portable screenshot tool for Windows 10 and 11: one `snippy.exe`, no installer
 
 ## Why Snippy
 
-- **Private by design.** Snips stay on your PC and in your clipboard. No cloud upload button, no
-  account, no public gallery links, and no telemetry.
-- **Portable and fast.** One ~5.5 MB exe with zero installer and instant capture: a low-level
-  `Win+Shift+S` hook freezes the screen in milliseconds on both Windows 10 and 11, frames travel
-  through WebView2 `SharedBuffer` without IPC copies, and invisible staging prevents the black flash
-  after display sleep.
-- **Everything in one overlay.** Switch modes, draw annotations, read text (including dual-script
-  English + Cyrillic), decode QR codes with one-click **Open link**, copy colours, and snap to
-  edges or UI controls without opening another window.
-- **Editor built for quick fixes.** Vector marks stay editable until export, text shows its outline
-  live while typing with a custom outline colour, `Alt`/`Ctrl` drags any placed element without
-  switching tools, hotkeys work on any keyboard layout, and the high-contrast `#RRGGBB` pill plus
-  expanding oval swatch make the active colour unmistakable at a glance.
+- **Private by default — no third-party image hosts.** Snips stay on your PC and in your
+  clipboard unless you explicitly trigger **Web Search (`P`)**. Even then, the image is sent
+  directly from your own browser through a one-shot in-memory loopback handoff: no public image
+  links, no temp files, no account, and no telemetry.
+- **Portable, tiny, and reliable.** One ~5.5 MB exe with zero installer and instant capture: a
+  low-level `Win+Shift+S` hook freezes the screen in milliseconds on both Windows 10 and 11, frames
+  travel through WebView2 `SharedBuffer` without IPC copies, invisible staging prevents the black
+  flash after display sleep, and shell-ready startup plus automatic WebView2 retry keep elevated
+  passwordless auto-logon starts reliable.
+- **Everything in one overlay.** Switch modes (`R`/`F`/`W`/`S`), draw annotations inline (`D`),
+  launch **Web Search** (`P`), read dual-script text (English + Cyrillic) and decode QR codes with
+  one-click **Open link** (`T`), copy colours (`C`), and snap to edges or UI controls (`Alt`) —
+  all independent of keyboard layout.
+- **Editor & Quick actions built for speed.** Vector marks stay editable until export, text shows
+  its outline live while typing with a custom outline colour, `Alt`/`Ctrl` drags any placed element
+  without switching tools, the high-contrast `#RRGGBB` pill plus expanding oval swatch make the
+  active colour unmistakable at a glance, and right-clicking a recent snip runs **Quick actions**
+  (`Scan QR code`, `Scan for text`, `Web Search`) without opening the editor.
 
 | Feature | Snippy | Windows Snipping Tool | ShareX | Lightshot | Snipaste |
 |---|---|---|---|---|---|
 | Portable single file | **~5.5 MB exe** | Built-in UWP | Large installer / suite | Small installer | Zip / installer |
-| 100% local (no uploads / accounts) | **Yes** | Yes | Optional uploaders | Upload sends publicly | Yes |
+| 100% local (no uploads / accounts) | **Yes** (optional `P` Web Search) | Yes | Optional uploaders | Upload sends publicly | Yes |
 | Instant `Win+Shift+S` takeover (Win 10 & 11) | **Yes** | Native | Hotkey only | Hotkey only | Hotkey only |
 | Draw before saving (in overlay) | **Yes** | No | Yes | Yes | Yes |
 | Edge & UI control snapping (`Alt`) | **Yes** | No | Yes | No | Yes |
 | Offline OCR (dual-script safe) | **Yes** | Single-engine | Extra / online / OCR | No | No (Pro / OCR plug-in) |
 | Built-in QR decode + Open link | **Yes** | Limited (newer Win 11) | Separate tool | No | No |
+| Google Lens search (`P`) | **Yes (built-in, private)** | No | Via public host + URL | Via public upload | No |
+| Quick actions on recent snips (OCR / QR / Web Search) | **Yes** | No | Partial | No | No |
 | Colour picker in overlay (`C`) | **Yes (HEX/RGB/HSL)** | No | Separate tool | No | Yes |
 | Live text outline + custom outline colour | **Yes** | Basic | Basic | No | Basic |
 | Move any placed mark with `Alt`/`Ctrl` | **Yes** | No | Select tool | Limited | Limited |
@@ -86,7 +94,11 @@ While choosing an area, `R`, `F`, `W` and `S` (or `1`–`4`) switch between rect
 free-form, window and full-screen; the keys work in any keyboard layout. `C` copies the colour under
 the pointer as hex (the preview shows RGB and HSL too). `T` reads the area (the selection, or the
 window or screen under the pointer): QR codes are decoded, otherwise the text is recognised, and the
-result goes to the clipboard. `D` turns on **Draw**: a rectangle then stays open after the drag, with
+result goes to the clipboard. `P` (or the **Web Search** button in the overlay bar) searches that area with Google Lens: click
+**Web Search** or press `P` before selecting and then select normally, or hold a drag and press `P`,
+press `Ctrl+A` then `P`, or hover in window/screen mode and press `P` (also works with `Alt` +
+hover over a control) and the results open in your default browser — nothing is saved to disk or
+copied. `D` turns on **Draw**: a rectangle then stays open after the drag, with
 pen `P` (the default), marker `H`, arrow `A`, box `R`, text `T` and pixelate `B` (which blurs the
 drawing under it too), `Ctrl+Z` to undo and `Enter`
 to keep it with the drawing. The mode bar scales to the monitor (about a third of its width) and
@@ -162,7 +174,8 @@ the Russian engine misreads English (`I` as `l`, `300` as `ЗОО`), and the Eng
 Cyrillic. QR codes in the picture are decoded as well, listed first, and included in Copy all text.
 
 A recent snip's right-click menu has **Quick actions**: Scan QR code and Scan for text copy what
-they find to the clipboard without opening the editor.
+they find to the clipboard without opening the editor, and Web Search opens the snip in Google
+Lens.
 
 `Ctrl+C` copies the image, `Ctrl+S` saves a copy next to the original, `Ctrl+Shift+S` saves as,
 `Ctrl+Z` / `Ctrl+Y` undo and redo, `Ctrl` + mouse wheel zooms.
@@ -267,6 +280,7 @@ To keep build output on another drive, set `$env:CARGO_TARGET_DIR` before buildi
 | `src-tauri/src/clipboard.rs` | Copies images to the clipboard. |
 | `src-tauri/src/shortcuts.rs` | Registers the global hotkeys. |
 | `src-tauri/src/keyhook.rs` | Low-level `Win+Shift+S` hook and clean shutdown unhooking. |
+| `src-tauri/src/lens.rs` | Google Lens browser upload handoff. |
 | `src-tauri/src/screenclip.rs` | Win+Shift+S / Print Screen integration and Windows' current settings. |
 | `src-tauri/src/scan.rs` | QR code decoder (`rqrr` + `rxing` fallback) and URL validation. |
 | `src-tauri/src/hidden_window.rs` | Hidden owner window for `OpenClipboard` and `WM_COPYDATA` hand-off. |
@@ -309,6 +323,11 @@ every file from `icon.png` and replaces them with scaled-down copies (it also wr
   privileges only when "Run as administrator" is on; the task definition is written to a new file
   that is reopened read-only, checked and kept locked against changes until Task Scheduler has
   read it.
+- **Web Search** uses a single-use `127.0.0.1` loopback page with a random 64-hex token, drains full
+  request headers with a clean TCP `FIN`, validates the `Host` header, enforces a strict CSP
+  (`form-action https://lens.google.com; frame-ancestors 'none'`), sets `no-referrer` and
+  `no-store`, keeps the JPEG strictly in memory, and closes the socket immediately after serving the
+  page once.
 - Updates are verified as described above before anything is replaced.
 
 ## Support

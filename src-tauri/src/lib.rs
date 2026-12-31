@@ -11,6 +11,7 @@ mod hidden_window;
 mod imageops;
 mod instances;
 mod keyhook;
+mod lens;
 mod notify;
 mod ocr;
 mod overlay;
@@ -377,6 +378,7 @@ pub fn run() {
             }
             log::info!("Starting: {}", crash::environment());
             trace::step("setup: plugins ready");
+            overlay::wait_for_desktop_shell();
             let config = app.state::<AppState>().config()?;
             tray::setup(app)?;
             trace::step("setup: tray icon ready");
@@ -426,10 +428,12 @@ pub fn run() {
             commands::finish_colour,
             commands::finish_drawn,
             commands::scan_capture,
+            commands::lens_capture,
             commands::editor_qr,
             commands::open_qr_url,
             commands::open_support_url,
             commands::finish_scan,
+            commands::finish_lens,
             commands::finish_window,
             commands::finish_monitor,
             commands::recent_captures,

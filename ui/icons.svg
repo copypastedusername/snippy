@@ -183,4 +183,10 @@
     <path d="M13.75 9.25h1.25a2 2 0 0 1 0 4h-1.4"/>
     <path d="M3.25 16.75h11.5M7.25 3.25c0 1.25-.75 1.75-.75 2.75M10.75 3.25c0 1.25-.75 1.75-.75 2.75"/>
   </symbol>
+
+  <symbol id="globe" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="10" cy="10" r="7"/>
+    <ellipse cx="10" cy="10" rx="3.1" ry="7"/>
+    <path d="M3 10h14M3.95 6.5h12.1M3.95 13.5h12.1"/>
+  </symbol>
 </svg>

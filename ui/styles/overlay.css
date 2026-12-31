@@ -64,6 +64,14 @@ body[data-mode="fullscreen"] {
   gap: 4px;
 }
 
+.toolbar-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: rgba(255, 255, 255, 0.14);
+  flex-shrink: 0;
+}
+
 .tool-button {
   display: inline-flex;
   align-items: center;
@@ -113,6 +121,15 @@ body[data-mode="fullscreen"] {
 .tool-button[aria-pressed="true"] {
   color: var(--accent);
   background: var(--accent-subtle);
+}
+
+body[data-lens="on"] .draw-toggle[aria-pressed="true"] {
+  color: inherit;
+  background: transparent;
+}
+
+body[data-lens="on"] .draw-toggle[aria-pressed="true"]:hover {
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .close-button:hover {
