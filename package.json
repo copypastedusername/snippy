@@ -2,6 +2,7 @@
   "name": "snippy",
   "private": true,
   "version": "0.1.3",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "scripts": {
     "tauri": "tauri",
     "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1",

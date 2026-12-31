@@ -335,7 +335,7 @@ every file from `icon.png` and replaces them with scaled-down copies (it also wr
 
 ## Support
 
-Snippy is a free, open-source personal project. If it saves you time, you can support the author:
+Snippy is a free personal project. If it saves you time, you can support the author:
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/copypastedusername)
 
@@ -344,3 +344,7 @@ Snippy is a free, open-source personal project. If it saves you time, you can su
 Snippy's interface uses [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (Latin and
 Cyrillic, weights 400 to 700), bundled so it works offline and licensed under the SIL Open Font
 License 1.1; the licence is in `ui/fonts/OFL.txt`.
+
+## License
+
+Snippy is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
