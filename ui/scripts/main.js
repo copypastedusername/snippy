@@ -66,6 +66,7 @@ const elements = {
   closeTraySwitch: document.getElementById('closeTraySwitch'),
   startMinimizedSwitch: document.getElementById('startMinimizedSwitch'),
   previewSelect: document.getElementById('previewSelect'),
+  flyoutMonitorSelect: document.getElementById('flyoutMonitorSelect'),
   updatesSwitch: document.getElementById('updatesSwitch'),
   versionLabel: document.getElementById('versionLabel'),
   updateNote: document.getElementById('updateNote'),
@@ -423,9 +424,11 @@ function renderConfig(preserveActive = true) {
   setControlChecked(elements.closeTraySwitch, config.behavior.close_to_tray, preserveActive);
   setControlChecked(elements.startMinimizedSwitch, config.behavior.start_minimized, preserveActive);
   setControlValue(elements.previewSelect, previewChoice(config.behavior), preserveActive);
+  setControlValue(elements.flyoutMonitorSelect, config.behavior.flyout_monitor ?? 'primary', preserveActive);
   setControlChecked(elements.updatesSwitch, config.behavior.check_updates, preserveActive);
   setControlChecked(elements.windowsNotificationsSwitch, config.behavior.windows_notifications, preserveActive);
   elements.windowsNotificationsSwitch.disabled = !config.behavior.show_flyout;
+  elements.flyoutMonitorSelect.disabled = !config.behavior.show_flyout || config.behavior.windows_notifications;
   setControlChecked(elements.screenclipSwitch, config.behavior.handle_screenclip, preserveActive);
   setControlChecked(elements.printScreenSwitch, config.behavior.handle_print_screen, preserveActive);
   setControlChecked(elements.windowsOnlySwitch, config.behavior.windows_shortcuts_only, preserveActive);
@@ -466,6 +469,9 @@ function preserveActiveEdit(incoming) {
     case 'previewSelect':
       next.behavior.show_flyout = config.behavior.show_flyout;
       next.behavior.preview_seconds = config.behavior.preview_seconds;
+      break;
+    case 'flyoutMonitorSelect':
+      next.behavior.flyout_monitor = config.behavior.flyout_monitor;
       break;
     default:
       if (active.classList.contains('hotkey-input')) {
@@ -842,9 +848,20 @@ function bindConfigControls() {
     config.behavior.show_flyout = choice !== 'off';
     if (choice !== 'off') config.behavior.preview_seconds = Number(choice);
     elements.windowsNotificationsSwitch.disabled = !config.behavior.show_flyout;
+    elements.flyoutMonitorSelect.disabled = !config.behavior.show_flyout || config.behavior.windows_notifications;
     void saveConfig();
   });
-  elements.windowsNotificationsSwitch.addEventListener('change', () => { if (!config) return; config.behavior.windows_notifications = elements.windowsNotificationsSwitch.checked; void saveConfig(); });
+  elements.flyoutMonitorSelect.addEventListener('change', () => {
+    if (!config) return;
+    config.behavior.flyout_monitor = elements.flyoutMonitorSelect.value;
+    void saveConfig();
+  });
+  elements.windowsNotificationsSwitch.addEventListener('change', () => {
+    if (!config) return;
+    config.behavior.windows_notifications = elements.windowsNotificationsSwitch.checked;
+    elements.flyoutMonitorSelect.disabled = !config.behavior.show_flyout || config.behavior.windows_notifications;
+    void saveConfig();
+  });
   const bindWindowsShortcut = (control, field) => {
     control.addEventListener('change', () => {
       if (!config) return;

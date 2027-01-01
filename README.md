@@ -189,6 +189,7 @@ Lens.
 |---|---|
 | Run as administrator | Keeps hotkeys working over elevated apps and full-screen games. With "Start with Windows" on, Snippy starts elevated silently; otherwise Windows asks every time. On a standard (non-administrator) account it does not apply: Windows could only elevate Snippy as another account, so Snippy runs normally and never asks. |
 | Show preview after capture | How long the preview stays on screen: 3, 5 or 10 seconds, or off. |
+| Preview monitor | Which monitor the preview flyout appears on: **Primary monitor** (default) or **Capture monitor** (the display where the snip was taken). |
 | Use Windows notifications | Announces snips (and updates) as Windows notifications with Edit / Show in folder buttons. Windows decides how long they stay on screen. |
 | File name pattern | Date and time tokens: `%Y` year, `%m` month, `%d` day, `%H` hour, `%M` minute, `%S` second. |
 | Sound when snipping | Off by default. Built-in 48 kHz stereo presets: Camera shutter, Tactile snap, Soft pop, Glass chime, Focus lock, and Synth pulse. |

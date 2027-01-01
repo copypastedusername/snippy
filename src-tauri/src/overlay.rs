@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -868,15 +869,27 @@ fn place_flyout(app: &tauri::AppHandle, size: (i64, i64)) -> Result<(), String> 
         log::warn!("Flyout was not created; skipping capture notification");
         return Ok(());
     };
-    let cursor = crate::screen::cursor_position();
-    let monitor = unsafe {
-        MonitorFromPoint(
-            POINT {
-                x: cursor.0,
-                y: cursor.1,
-            },
-            MONITOR_DEFAULTTONEAREST,
-        )
+    let flyout_monitor = app
+        .state::<crate::AppState>()
+        .config()
+        .map(|config| config.behavior.flyout_monitor)
+        .unwrap_or_default();
+    let monitor = match flyout_monitor {
+        crate::config::FlyoutMonitor::Primary => unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        },
+        crate::config::FlyoutMonitor::Capture => {
+            let cursor = crate::screen::cursor_position();
+            unsafe {
+                MonitorFromPoint(
+                    POINT {
+                        x: cursor.0,
+                        y: cursor.1,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                )
+            }
+        }
     };
     if monitor.is_invalid() {
         return Err("Could not find a monitor for the flyout".to_owned());

@@ -162,6 +162,28 @@ impl Default for OutputConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlyoutMonitor {
+    #[default]
+    Primary,
+    Capture,
+}
+
+impl<'de> Deserialize<'de> for FlyoutMonitor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(if value == "capture" {
+            Self::Capture
+        } else {
+            Self::Primary
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BehaviorConfig {
@@ -173,6 +195,9 @@ pub struct BehaviorConfig {
     pub start_minimized: bool,
     #[serde(default = "default_true")]
     pub show_flyout: bool,
+    /// Which monitor Snippy's preview flyout appears on: primary or where the snip was taken.
+    #[serde(default)]
+    pub flyout_monitor: FlyoutMonitor,
     /// Registered as a handler for Win+Shift+S (`ms-screenclip:` links); see `screenclip.rs`.
     #[serde(default)]
     pub handle_screenclip: bool,
@@ -201,6 +226,7 @@ impl Default for BehaviorConfig {
             close_to_tray: true,
             start_minimized: false,
             show_flyout: true,
+            flyout_monitor: FlyoutMonitor::default(),
             handle_screenclip: false,
             handle_print_screen: false,
             windows_shortcuts_only: false,
@@ -860,6 +886,25 @@ mod tests {
             super::Loaded::Parsed(config, dropped) => {
                 assert_eq!(config.capture.sound, crate::sound::CaptureSound::Snap);
                 assert!(dropped.is_empty(), "unexpected dropped: {dropped:?}");
+            }
+            _ => panic!("expected parsed config"),
+        }
+    }
+
+    #[test]
+    fn flyout_monitor_round_trips_and_rejects_unknown_values() {
+        assert_eq!(Config::default().behavior.flyout_monitor, super::FlyoutMonitor::Primary);
+        match super::parse_lenient(br#"{"behavior":{"flyout_monitor":"capture"}}"#) {
+            super::Loaded::Parsed(config, dropped) => {
+                assert_eq!(config.behavior.flyout_monitor, super::FlyoutMonitor::Capture);
+                assert!(dropped.is_empty(), "unexpected dropped: {dropped:?}");
+            }
+            _ => panic!("expected parsed config"),
+        }
+        match super::parse_lenient(br#"{"behavior":{"flyout_monitor":"sideways"}}"#) {
+            super::Loaded::Parsed(config, dropped) => {
+                assert_eq!(config.behavior.flyout_monitor, super::FlyoutMonitor::Primary);
+                assert_eq!(dropped, ["behavior.flyout_monitor"]);
             }
             _ => panic!("expected parsed config"),
         }
